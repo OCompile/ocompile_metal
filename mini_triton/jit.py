@@ -1,15 +1,22 @@
 import ast
 import inspect
+import hashlib  # <--- Added
 from typing import Optional, TypeVar, Callable, Generic
+from mini_triton.compiler import compile_kernel
 
 T = TypeVar("T")
 
 class MiniJITFunction(Generic[T]):
     def __init__(self, fn: T):
         self.fn = fn
-        # 1. Parse the AST immediately upon decoration (The "JIT" phase)
+        #Parse the AST immediately upon decoration (The "JIT" phase)
         source_code = inspect.getsource(fn) # type: ignore
         self.tree = ast.parse(source_code)
+
+        #a cache for kernels
+        self.kernel_cache = {}
+
+
         
     def __getitem__(self, grid) -> Callable[..., None]:
         """
@@ -26,7 +33,17 @@ class MiniJITFunction(Generic[T]):
         This is where our compiler pipeline and hardware execution 
         will live
         """
-        pass
+        tensor_x, tensor_y, tensor_out, n_elements = args
+        cache_key = f"{tensor_x.dtype}_{tensor_x.shape}_{n_elements}"
+        hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
+
+        if hash_id in self.kernel_cache:
+            print('kernel in cache')
+            compiled_kernel = self.kernel_cache[hash_id]
+        else:
+            _, compiled_kernel = compile_kernel(cache_key)
+            self.kernel_cache[cache_key] = compiled_kernel
+        compiled_kernel.launch(tensor_x, tensor_y, tensor_out, n_elements)
 
 def jit(fn: Optional[T] = None) -> MiniJITFunction[T] | Callable[[T], MiniJITFunction[T]]:
     """
