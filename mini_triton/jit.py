@@ -31,7 +31,9 @@ class MiniJITFunction(Generic[T]):
     def run(self, grid, *args, **kwargs):
         """
         This is where our compiler pipeline and hardware execution 
-        will live
+        will live.
+
+        grid is not used yet
         """
         tensor_x, tensor_y, tensor_out, n_elements = args
         cache_key = f"{tensor_x.dtype}_{tensor_x.shape}_{n_elements}"
@@ -42,8 +44,10 @@ class MiniJITFunction(Generic[T]):
             compiled_kernel = self.kernel_cache[hash_id]
         else:
             _, compiled_kernel = compile_kernel(cache_key)
-            self.kernel_cache[cache_key] = compiled_kernel
+            self.kernel_cache[hash_id] = compiled_kernel
+        print("-> JIT: About to call compiled extension launch function...", flush=True)
         compiled_kernel.launch(tensor_x, tensor_y, tensor_out, n_elements)
+        print("-> JIT: Call completed!", flush=True)
 
 def jit(fn: Optional[T] = None) -> MiniJITFunction[T] | Callable[[T], MiniJITFunction[T]]:
     """
