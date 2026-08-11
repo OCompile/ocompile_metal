@@ -114,6 +114,7 @@ class MSLVisitor(ast.NodeVisitor):
 MSL_KERNEL_TEMPLATE = """
 #include <metal_stdlib>
 using namespace metal;
+#define BLOCK_SIZE {block_size}
 kernel void {kernel_name}(
     device const float* x_ptr     [[buffer(0)]],
     device const float* y_ptr     [[buffer(1)]],
@@ -132,7 +133,11 @@ def generate_msl(tree: ast.Module, kernel_name: str = "vector_add_kernel") -> st
     visitor = MSLVisitor()
     visitor.visit(fn_def)
     body = visitor.get_msl_body()
-    return MSL_KERNEL_TEMPLATE.format(kernel_name=kernel_name, body=body)
+    return MSL_KERNEL_TEMPLATE.format(
+        kernel_name=kernel_name,
+        body=body,
+        block_size=BLOCK_SIZE,   # the module-level constant already defined at the top of compiler.py
+    )
 
 
 CPP_HARNESS_TEMPLATE = """

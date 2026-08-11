@@ -36,7 +36,7 @@ class MiniJITFunction(Generic[T]):
         grid is not used yet
         """
         tensor_x, tensor_y, tensor_out, n_elements = args
-        cache_key = f"{tensor_x.dtype}_{tensor_x.shape}_{n_elements}"
+        cache_key = f"{self.source_code}_{tensor_x.dtype}_{tensor_x.shape}_{n_elements}"
         hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
 
         if hash_id in self.kernel_cache:
