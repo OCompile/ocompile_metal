@@ -1,6 +1,6 @@
 import ast
 import inspect
-import hashlib  # <--- Added
+import hashlib  
 from typing import Optional, TypeVar, Callable, Generic
 from mini_triton.compiler import compile_kernel
 
@@ -43,7 +43,7 @@ class MiniJITFunction(Generic[T]):
             print('kernel in cache')
             compiled_kernel = self.kernel_cache[hash_id]
         else:
-            _, compiled_kernel = compile_kernel(cache_key)
+            _, compiled_kernel = compile_kernel(cache_key, self.tree)
             self.kernel_cache[hash_id] = compiled_kernel
         print("-> JIT: About to call compiled extension launch function...", flush=True)
         compiled_kernel.launch(tensor_x, tensor_y, tensor_out, n_elements)
