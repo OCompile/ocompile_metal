@@ -200,9 +200,6 @@ void launch(torch::Tensor x, torch::Tensor y, torch::Tensor out, int n_elements)
 
 def compile_kernel(cache_key: str, tree: ast.Module):
     hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
-    print("=== AST ===")
-    print(ast.dump(tree, indent=4))
-    print("============")
     msl_source = generate_msl(tree)
     print("=== GENERATED MSL ===")
     print(msl_source)
