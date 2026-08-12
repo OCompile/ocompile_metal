@@ -10,8 +10,8 @@ class MiniJITFunction(Generic[T]):
     def __init__(self, fn: T):
         self.fn = fn
         #Parse the AST immediately upon decoration (The "JIT" phase)
-        source_code = inspect.getsource(fn) # type: ignore
-        self.tree = ast.parse(source_code)
+        self.source_code = inspect.getsource(fn) # type: ignore
+        self.tree = ast.parse(self.source_code)
 
         #a cache for kernels
         self.kernel_cache = {}

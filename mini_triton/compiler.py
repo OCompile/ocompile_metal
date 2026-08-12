@@ -53,9 +53,12 @@ class MSLVisitor(ast.NodeVisitor):
 
     def _to_index_expr(self, ptr_plus_offset: str) -> str:
         # "(x_ptr + offsets)" -> "x_ptr[offsets]"
-        inner = ptr_plus_offset.strip("()")
+        inner = ptr_plus_offset
+        if inner.startswith("(") and inner.endswith(")"):
+            inner = inner[1:-1]
         ptr, offset = [s.strip() for s in inner.split("+", 1)]
         return f"{ptr}[{offset}]"
+
     #Get Operators
     def eval_call(self, node: ast.Call) -> str:
         func_name = self._call_name(node.func)
@@ -197,6 +200,9 @@ void launch(torch::Tensor x, torch::Tensor y, torch::Tensor out, int n_elements)
 
 def compile_kernel(cache_key: str, tree: ast.Module):
     hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
+    print("=== AST ===")
+    print(ast.dump(tree, indent=4))
+    print("============")
     msl_source = generate_msl(tree)
     print("=== GENERATED MSL ===")
     print(msl_source)
