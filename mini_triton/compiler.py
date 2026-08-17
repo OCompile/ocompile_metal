@@ -1,7 +1,8 @@
 import ast
-import os
 import hashlib
+from mini_triton.signature import ArgSpec, DTYPE_MAP
 from torch.utils.cpp_extension import load_inline
+
 
 BLOCK_SIZE = 1024
 
@@ -9,11 +10,12 @@ class MSLVisitor(ast.NodeVisitor):
     '''
     Walks a kernel written in python and emits an MSL kernel body
     '''
-    def __init__(self):
+    def __init__(self, arg_specs: list[ArgSpec]):
         self.env = {}
         self.pre_lines = []
         self.body_lines = []
         self.mask_expr = None
+        self.arg_names = {spec.name for spec in arg_specs}
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         self.args = [a.arg for a in node.args.args]
@@ -50,6 +52,7 @@ class MSLVisitor(ast.NodeVisitor):
         # turns tl.program_id -> "tl.program_id"
         if isinstance(func_node, ast.Attribute):
             return f"{func_node.value.id}.{func_node.attr}"
+        return func_node.id
 
     def _to_index_expr(self, ptr_plus_offset: str) -> str:
         # "(x_ptr + offsets)" -> "x_ptr[offsets]"
@@ -64,33 +67,37 @@ class MSLVisitor(ast.NodeVisitor):
         func_name = self._call_name(node.func)
 
         if func_name == "tl.program_id":
-            return "threadgroup_position_in_grid.x"
-        
+            axis = 0
+            if node.args and isinstance(node.args[0], ast.Constant):
+                axis = node.args[0].value
+            #Protect against key-word arguments
+            elif node.keywords:
+                for kw in node.keywords:
+                    if kw.arg == "axis" and isinstance(kw.value, ast.Constant):
+                        axis = kw.value.value
+            axis_map = {0: "x", 1: "y", 2: "z"}
+            return f"threadgroup_position_in_grid.{axis_map[axis]}"
+    
         if func_name == "tl.arange":
             # tl.arange(0, BLOCK_SIZE) -> the per-thread lane index
             return "thread_index_in_threadgroup"
 
         if func_name == "tl.load":
-            ptr_expr = self.eval_expr(node.args[0])   # e.g. "(x_ptr + offsets)"
-            # ptr_expr already looks like "(x_ptr + offsets)" -> convert to indexing
+            ptr_expr = self.eval_expr(node.args[0])  
             return self._to_index_expr(ptr_expr)
 
         raise NotImplementedError(f"unhandled call: {func_name}")
 
     #Statement Handling
     def visit_Assign(self, node: ast.Assign):
-        assert len(node.targets) == 1
         target = node.targets[0].id
-        value_expr = self.eval_expr(node.value)
-        self.env[target] = value_expr
+        val = self.eval_expr(node.value)
+        self.env[target] = val
 
-        if target == "offsets" and "block_start" in self.env:
-            self.pre_lines.append(f"uint {target} = {value_expr};")
-        elif target == "mask":
-            self.mask_expr = value_expr
-        elif target in ("pid", "block_start"):
-            self.pre_lines.append(f"uint {target} = {value_expr};")
-        # x, y are load results -- no line needed, they're inlined at use site
+        if target == "mask":
+            self.mask_expr = val
+        else:
+            self.pre_lines.append(f"uint {target} = {val};")
 
     def visit_Expr(self, node: ast.Expr):
         # top-level call, e.g. tl.store(out_ptr + offsets, x + y, mask=mask)
@@ -129,19 +136,42 @@ kernel void {kernel_name}(
     {body}
 }}
 """
+MSL_TYPE = {
+    "pointer": "device float*",
+    "scalar_int": "device const int&",
+    "scalar_float": "device const float&",
+}
+
+def generate_msl_signature(specs: list[ArgSpec]) -> str:
+    lines = []
+    for spec in specs:
+        if spec.kind == "pointer":
+            msl_type = "device float*" if spec.is_output else "device const float*"
+        else:
+            msl_type = MSL_TYPE[spec.kind]
+        lines.append(f"    {msl_type} {spec.name} [[buffer({spec.index})]],")
+    lines.append("    uint3 threadgroup_position_in_grid  [[threadgroup_position_in_grid]],")
+    lines.append("    uint thread_index_in_threadgroup    [[thread_index_in_threadgroup]]")
+    return "\n".join(lines)
 
 def generate_msl(tree: ast.Module, kernel_name: str = "vector_add_kernel") -> str:
     fn_def = tree.body[0]
     assert isinstance(fn_def, ast.FunctionDef)
+
     visitor = MSLVisitor()
     visitor.visit(fn_def)
     body = visitor.get_msl_body()
-    return MSL_KERNEL_TEMPLATE.format(
-        kernel_name=kernel_name,
-        body=body,
-        block_size=BLOCK_SIZE,   # the module-level constant already defined at the top of compiler.py
-    )
 
+    return f"""
+    #include <metal_stdlib>
+    using namespace metal;
+    #define BLOCK_SIZE {BLOCK_SIZE}
+    kernel void {kernel_name}(
+    {signature}
+    ) {{
+        {body}
+    }}
+    """
 
 CPP_HARNESS_TEMPLATE = """
 #include <torch/extension.h>
