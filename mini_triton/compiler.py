@@ -3,13 +3,10 @@ import hashlib
 from mini_triton.signature import ArgSpec, generate_msl_signature
 from torch.utils.cpp_extension import load_inline
 
-
 BLOCK_SIZE = 1024
 
+
 class MSLVisitor(ast.NodeVisitor):
-    '''
-    Walks a kernel written in python and emits an MSL kernel body
-    '''
     def __init__(self, arg_specs: list[ArgSpec]):
         self.env = {}
         self.pre_lines = []
@@ -18,69 +15,58 @@ class MSLVisitor(ast.NodeVisitor):
         self.arg_names = {spec.name for spec in arg_specs}
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
-        self.args = [a.arg for a in node.args.args]
         for stmt in node.body:
             self.visit(stmt)
 
-    #Get Variables and Names
     def eval_expr(self, node) -> str:
         if isinstance(node, ast.Name):
-            if node.id in self.env:
-                return self.env[node.id]
-            if node.id in self.args:
-                return node.id
+            return self.env.get(node.id, node.id)
+
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return "true" if node.value else "false"
+            return str(node.value)
 
         if isinstance(node, ast.BinOp):
             lhs = self.eval_expr(node.left)
             rhs = self.eval_expr(node.right)
-            op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}[type(node.op)]
+            op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}[type(node.op)]
             return f"({lhs} {op} {rhs})"
 
         if isinstance(node, ast.Compare):
-            assert len(node.ops) == 1, "only single comparisons supported"
+            assert len(node.ops) == 1, "Only single comparisons supported"
             lhs = self.eval_expr(node.left)
             rhs = self.eval_expr(node.comparators[0])
-            op = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}[type(node.ops[0])]
+            op = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "=="}[type(node.ops[0])]
             return f"({lhs} {op} {rhs})"
 
         if isinstance(node, ast.Call):
             return self.eval_call(node)
 
-        raise NotImplementedError(f"unhandled expr node: {ast.dump(node)}") 
-    
+        raise NotImplementedError(f"Unhandled node type: {ast.dump(node)}")
+
     def _call_name(self, func_node) -> str:
-        # turns tl.program_id -> "tl.program_id"
         if isinstance(func_node, ast.Attribute):
             return f"{func_node.value.id}.{func_node.attr}"
         return func_node.id
 
-    #Get Operators
     def eval_call(self, node: ast.Call) -> str:
         func_name = self._call_name(node.func)
 
         if func_name == "tl.program_id":
-            axis = 0
-            if node.args and isinstance(node.args[0], ast.Constant):
-                axis = node.args[0].value
-            #Protect against key-word arguments
-            elif node.keywords:
-                for kw in node.keywords:
-                    if kw.arg == "axis" and isinstance(kw.value, ast.Constant):
-                        axis = kw.value.value
+            axis = node.args[0].value if isinstance(node.args[0], ast.Constant) else 0
             axis_map = {0: "x", 1: "y", 2: "z"}
             return f"threadgroup_position_in_grid.{axis_map[axis]}"
-    
+
         if func_name == "tl.arange":
-            # tl.arange(0, BLOCK_SIZE) -> the per-thread lane index
             return "thread_index_in_threadgroup"
 
         if func_name == "tl.load":
-            ptr_expr = self.eval_expr(node.args[0])  
-            return self._to_index_expr(ptr_expr)
+            ptr_expr = self.eval_expr(node.args[0])
+            return f"(*( {ptr_expr} ))"
 
-        raise NotImplementedError(f"unhandled call: {func_name}")
+        raise NotImplementedError(f"Unhandled function call: {func_name}")
 
-    #Statement Handling
     def visit_Assign(self, node: ast.Assign):
         target = node.targets[0].id
         val = self.eval_expr(node.value)
@@ -92,18 +78,15 @@ class MSLVisitor(ast.NodeVisitor):
             self.pre_lines.append(f"uint {target} = {val};")
 
     def visit_Expr(self, node: ast.Expr):
-        # top-level call, e.g. tl.store(out_ptr + offsets, x + y, mask=mask)
+        if not isinstance(node.value, ast.Call):
+            return
         call = node.value
         func_name = self._call_name(call.func)
         if func_name == "tl.store":
             ptr_expr = self.eval_expr(call.args[0])
-            index_expr = self._to_index_expr(ptr_expr)
-            value_expr = self.eval_expr(call.args[1])
-            self.body_lines.append(f"{index_expr} = {value_expr};")
-        else:
-            raise NotImplementedError(f"unhandled top-level call: {func_name}")
+            val_expr = self.eval_expr(call.args[1])
+            self.body_lines.append(f"*( {ptr_expr} ) = {val_expr};")
 
-    #Get Metal Shading Language
     def get_msl_body(self) -> str:
         lines = list(self.pre_lines)
         if self.mask_expr:
@@ -113,16 +96,17 @@ class MSLVisitor(ast.NodeVisitor):
             lines.extend(self.body_lines)
         return "\n    ".join(lines)
 
+
 def generate_msl(
-    tree: ast.Module, 
+    tree: ast.Module,
     arg_specs: list[ArgSpec],
-    kernel_name: str = "vector_add_kernel", 
-    block_size: int = 1024
+    kernel_name: str = "vector_add_kernel",
+    block_size: int = 1024,
 ) -> str:
     fn_def = tree.body[0]
     assert isinstance(fn_def, ast.FunctionDef), "Expected a FunctionDef node at top level"
 
-    visitor = MSLVisitor()
+    visitor = MSLVisitor(arg_specs)
     visitor.visit(fn_def)
     body_lines = visitor.get_msl_body()
 
@@ -136,15 +120,16 @@ using namespace metal;
 kernel void {kernel_name}(
 {signature}
 ) {{
-{body_lines}
+    {body_lines}
 }}
 """
 
+
 def generate_objc_harness(
     msl_code: str,
-    arg_specs: list,
+    arg_specs: list[ArgSpec],
     kernel_name: str = "vector_add_kernel",
-    block_size: int = 1024
+    block_size: int = 1024,
 ) -> str:
     cpp_signature_args = []
     binding_statements = []
@@ -216,29 +201,31 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
 
 
 def compile_and_load_metal_kernel(
-    cpp_source: str, 
+    cpp_source: str,
     kernel_name: str = "vector_add_kernel",
-    verbose: bool = False
+    verbose: bool = False,
 ):
     """
     JIT-compiles an Objective-C++ Metal harness using PyTorch's cpp_extension loader.
     """
-    # 1. Compiler and Linker flags for Apple Silicon Metal framework
+    src_hash = hashlib.md5(cpp_source.encode("utf-8")).hexdigest()[:8]
+    module_name = f"metal_{kernel_name}_{src_hash}"
+
     extra_cflags = [
         "-O3",
         "-std=c++17",
-        "-fobjc-arc",  # Enable Automatic Reference Counting for Objective-C objects
-    ]
-    
-    extra_ldflags = [
-        "-framework", "Metal",
-        "-framework", "Foundation",
+        "-fobjc-arc",
     ]
 
-    # 2. JIT Compile and load the extension
-    # load_inline creates a dynamic C++ extension module on the fly
+    extra_ldflags = [
+        "-framework",
+        "Metal",
+        "-framework",
+        "Foundation",
+    ]
+
     module = load_inline(
-        name=f"metal_{kernel_name}",
+        name=module_name,
         cpp_sources=[cpp_source],
         functions=["launch"],
         extra_cflags=extra_cflags,
@@ -246,5 +233,5 @@ def compile_and_load_metal_kernel(
         with_cuda=False,
         verbose=verbose,
     )
-    
+
     return module
