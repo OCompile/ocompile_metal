@@ -1,6 +1,6 @@
 import ast
 import hashlib
-from mini_triton.signature import ArgSpec, DTYPE_MAP
+from mini_triton.signature import ArgSpec, generate_msl_signature
 from torch.utils.cpp_extension import load_inline
 
 
@@ -53,14 +53,6 @@ class MSLVisitor(ast.NodeVisitor):
         if isinstance(func_node, ast.Attribute):
             return f"{func_node.value.id}.{func_node.attr}"
         return func_node.id
-
-    def _to_index_expr(self, ptr_plus_offset: str) -> str:
-        # "(x_ptr + offsets)" -> "x_ptr[offsets]"
-        inner = ptr_plus_offset
-        if inner.startswith("(") and inner.endswith(")"):
-            inner = inner[1:-1]
-        ptr, offset = [s.strip() for s in inner.split("+", 1)]
-        return f"{ptr}[{offset}]"
 
     #Get Operators
     def eval_call(self, node: ast.Call) -> str:
@@ -120,126 +112,139 @@ class MSLVisitor(ast.NodeVisitor):
         else:
             lines.extend(self.body_lines)
         return "\n    ".join(lines)
-       
-MSL_KERNEL_TEMPLATE = """
-#include <metal_stdlib>
-using namespace metal;
-#define BLOCK_SIZE {block_size}
-kernel void {kernel_name}(
-    device const float* x_ptr     [[buffer(0)]],
-    device const float* y_ptr     [[buffer(1)]],
-    device float* out_ptr         [[buffer(2)]],
-    device const int& n_elements  [[buffer(3)]],
-    uint3 threadgroup_position_in_grid  [[threadgroup_position_in_grid]],
-    uint thread_index_in_threadgroup    [[thread_index_in_threadgroup]]
-) {{
-    {body}
-}}
-"""
-MSL_TYPE = {
-    "pointer": "device float*",
-    "scalar_int": "device const int&",
-    "scalar_float": "device const float&",
-}
 
-def generate_msl_signature(specs: list[ArgSpec]) -> str:
-    lines = []
-    for spec in specs:
-        if spec.kind == "pointer":
-            msl_type = "device float*" if spec.is_output else "device const float*"
-        else:
-            msl_type = MSL_TYPE[spec.kind]
-        lines.append(f"    {msl_type} {spec.name} [[buffer({spec.index})]],")
-    lines.append("    uint3 threadgroup_position_in_grid  [[threadgroup_position_in_grid]],")
-    lines.append("    uint thread_index_in_threadgroup    [[thread_index_in_threadgroup]]")
-    return "\n".join(lines)
-
-def generate_msl(tree: ast.Module, kernel_name: str = "vector_add_kernel") -> str:
+def generate_msl(
+    tree: ast.Module, 
+    arg_specs: list[ArgSpec],
+    kernel_name: str = "vector_add_kernel", 
+    block_size: int = 1024
+) -> str:
     fn_def = tree.body[0]
-    assert isinstance(fn_def, ast.FunctionDef)
+    assert isinstance(fn_def, ast.FunctionDef), "Expected a FunctionDef node at top level"
 
     visitor = MSLVisitor()
     visitor.visit(fn_def)
-    body = visitor.get_msl_body()
+    body_lines = visitor.get_msl_body()
 
-    return f"""
-    #include <metal_stdlib>
-    using namespace metal;
-    #define BLOCK_SIZE {BLOCK_SIZE}
-    kernel void {kernel_name}(
-    {signature}
-    ) {{
-        {body}
-    }}
-    """
+    signature = generate_msl_signature(arg_specs)
 
-CPP_HARNESS_TEMPLATE = """
-#include <torch/extension.h>
+    return f"""#include <metal_stdlib>
+using namespace metal;
+
+#define BLOCK_SIZE {block_size}
+
+kernel void {kernel_name}(
+{signature}
+) {{
+{body_lines}
+}}
+"""
+
+def generate_objc_harness(
+    msl_code: str,
+    arg_specs: list,
+    kernel_name: str = "vector_add_kernel",
+    block_size: int = 1024
+) -> str:
+    cpp_signature_args = []
+    binding_statements = []
+
+    for spec in arg_specs:
+        if spec.kind == "pointer":
+            cpp_signature_args.append(f"torch::Tensor {spec.name}")
+            binding_statements.append(f"""
+        auto {spec.name}_contig = {spec.name}.contiguous();
+        id<MTLBuffer> buf_{spec.name} = [device newBufferWithBytesNoCopy:{spec.name}_contig.data_ptr()
+                                                                 length:{spec.name}_contig.nbytes()
+                                                                options:MTLResourceStorageModeShared
+                                                            deallocator:nil];
+        [encoder setBuffer:buf_{spec.name} offset:0 atIndex:{spec.index}];""")
+        elif spec.kind == "scalar_bool":
+            cpp_signature_args.append(f"bool {spec.name}")
+            binding_statements.append(f"        [encoder setBytes:&{spec.name} length:sizeof(bool) atIndex:{spec.index}];")
+        elif spec.kind == "scalar_int":
+            cpp_signature_args.append(f"int {spec.name}")
+            binding_statements.append(f"        [encoder setBytes:&{spec.name} length:sizeof(int) atIndex:{spec.index}];")
+        elif spec.kind == "scalar_float":
+            cpp_signature_args.append(f"float {spec.name}")
+            binding_statements.append(f"        [encoder setBytes:&{spec.name} length:sizeof(float) atIndex:{spec.index}];")
+
+    cpp_signature_args.extend(["int grid_x", "int grid_y", "int grid_z"])
+
+    return f"""#include <torch/extension.h>
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <iostream>
-#include <cstring>
 
 static NSString *shaderSource = [NSString stringWithUTF8String:R"MSL(
-{msl_source}
+{msl_code}
 )MSL"];
 
-void launch(torch::Tensor x, torch::Tensor y, torch::Tensor out, int n_elements) {{
+void launch({", ".join(cpp_signature_args)}) {{
     @autoreleasepool {{
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
         NSError *error = nil;
+        
         id<MTLLibrary> library = [device newLibraryWithSource:shaderSource options:nil error:&error];
         if (!library) {{
-            std::cerr << "METAL COMPILATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n" << std::flush;
+            std::cerr << "METAL COMPILATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n";
             return;
         }}
-        id<MTLFunction> function = [library newFunctionWithName:@"vector_add_kernel"];
+        
+        id<MTLFunction> function = [library newFunctionWithName:@"{kernel_name}"];
         id<MTLComputePipelineState> pipelineState = [device newComputePipelineStateWithFunction:function error:&error];
 
         id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
         [encoder setComputePipelineState:pipelineState];
 
-        auto x_contig = x.contiguous();
-        auto y_contig = y.contiguous();
-        auto out_contig = out.contiguous();
-        size_t buffer_size = x_contig.numel() * sizeof(float);
+{"\n".join(binding_statements)}
 
-        id<MTLBuffer> bufX = [device newBufferWithBytes:x_contig.data_ptr<float>() length:buffer_size options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufY = [device newBufferWithBytes:y_contig.data_ptr<float>() length:buffer_size options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufOut = [device newBufferWithLength:buffer_size options:MTLResourceStorageModeShared];
-
-        [encoder setBuffer:bufX offset:0 atIndex:0];
-        [encoder setBuffer:bufY offset:0 atIndex:1];
-        [encoder setBuffer:bufOut offset:0 atIndex:2];
-        [encoder setBytes:&n_elements length:sizeof(int) atIndex:3];
-
-        int block_size = {block_size};
-        int num_blocks = (n_elements + block_size - 1) / block_size;
-        [encoder dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(block_size, 1, 1)];
+        [encoder dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
+                threadsPerThreadgroup:MTLSizeMake({block_size}, 1, 1)];
         [encoder endEncoding];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
-
-        memcpy(out_contig.data_ptr<float>(), [bufOut contents], buffer_size);
-        if (!out.is_contiguous()) {{ out.copy_(out_contig); }}
     }}
+}}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
+    m.def("launch", &launch, "Metal Kernel Launcher");
 }}
 """
 
-def compile_kernel(cache_key: str, tree: ast.Module):
-    hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
-    msl_source = generate_msl(tree)
-    print("=== GENERATED MSL ===")
-    print(msl_source)
-    print("======================")
 
-    full_cpp = CPP_HARNESS_TEMPLATE.format(msl_source=msl_source, block_size=BLOCK_SIZE)
-    compiled_extension = load_inline(
-        name=f"inline_metal_{hash_id}",
-        cpp_sources=[full_cpp],
+def compile_and_load_metal_kernel(
+    cpp_source: str, 
+    kernel_name: str = "vector_add_kernel",
+    verbose: bool = False
+):
+    """
+    JIT-compiles an Objective-C++ Metal harness using PyTorch's cpp_extension loader.
+    """
+    # 1. Compiler and Linker flags for Apple Silicon Metal framework
+    extra_cflags = [
+        "-O3",
+        "-std=c++17",
+        "-fobjc-arc",  # Enable Automatic Reference Counting for Objective-C objects
+    ]
+    
+    extra_ldflags = [
+        "-framework", "Metal",
+        "-framework", "Foundation",
+    ]
+
+    # 2. JIT Compile and load the extension
+    # load_inline creates a dynamic C++ extension module on the fly
+    module = load_inline(
+        name=f"metal_{kernel_name}",
+        cpp_sources=[cpp_source],
         functions=["launch"],
-        extra_cflags=["-x objective-c++", "-framework Metal -framework Foundation"],
+        extra_cflags=extra_cflags,
+        extra_ldflags=extra_ldflags,
+        with_cuda=False,
+        verbose=verbose,
     )
-    return hash_id, compiled_extension
+    
+    return module

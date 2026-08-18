@@ -23,6 +23,27 @@ class ArgSpec:
     def msl_type(self) -> str:
         return DTYPE_MAP.get(self.dtype, "float")
 
+    @property
+    def msl_decl(self) -> str:
+        """Emits the full MSL variable declaration for this parameter."""
+        base = self.msl_type
+        
+        if self.kind == "pointer":
+            # Check if parameter name implies output (or default to mutable device pointer)
+            # Alternatively, treat all pointer arguments as `device <type>*` or `device const <type>*`
+            if "out" in self.name:
+                return f"device {base}*"
+            return f"device const {base}*"
+            
+        elif self.kind == "scalar_int":
+            return f"device const int&"
+        elif self.kind == "scalar_float":
+            return f"device const float&"
+        elif self.kind == "scalar_bool":
+            return f"device const bool&"
+        else:
+            raise ValueError(f"Unknown ArgSpec kind: {self.kind}")
+
 
 def get_kernel_param_types(fn_def: ast.FunctionDef) -> tuple[list[str], dict[str, str]]:
     """
@@ -86,3 +107,13 @@ def build_signature(
         specs.append(ArgSpec(name=name, kind=kind, dtype=dtype, index=i))
 
     return specs
+
+def generate_msl_signature(specs: list[ArgSpec]) -> str:
+    lines = []
+    for spec in specs:
+        lines.append(f"    {spec.msl_decl} {spec.name} [[buffer({spec.index})]],")
+        
+    # Append thread indexing intrinsics
+    lines.append("    uint3 threadgroup_position_in_grid  [[threadgroup_position_in_grid]],")
+    lines.append("    uint thread_index_in_threadgroup    [[thread_index_in_threadgroup]]")
+    return "\n".join(lines)
