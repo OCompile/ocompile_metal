@@ -33,13 +33,7 @@ class MiniJITFunction(Generic[T]):
             return self.run(grid, *args, **kwargs)
         return launcher
 
-    def run(self, grid, *args, **kwargs):
-        """
-        This is where our compiler pipeline and hardware execution 
-        will live.
-
-        grid is not used yet
-        """
+def run(self, grid, *args, **kwargs):
         # 1. Map incoming *args and **kwargs to all named parameters
         bound_args = {}
         for name, val in zip(self.all_param_names[:len(args)], args):
@@ -53,11 +47,11 @@ class MiniJITFunction(Generic[T]):
         # 3. Build ArgSpecs ONLY for runtime parameters
         arg_specs = build_signature(self.runtime_names, runtime_values)
 
-        #4. Include constexpr values in the Cache Key
+        # 4. Include constexpr values in Cache Key (Exclude tensor shapes to allow reuse across sequence lengths)
         cache_parts = [self.source_code]
         for spec, val in zip(arg_specs, runtime_values):
             if spec.kind == "pointer":
-                cache_parts.append(f"{spec.name}:{val.dtype}:{val.shape}")
+                cache_parts.append(f"{spec.name}:ptr:{val.dtype}")
             else:
                 cache_parts.append(f"{spec.name}:{spec.kind}")
 
@@ -82,13 +76,27 @@ class MiniJITFunction(Generic[T]):
         grid_dims = grid(constexpr_values) if callable(grid) else grid
         if isinstance(grid_dims, int):
             grid_dims = (grid_dims, 1, 1)
+        elif len(grid_dims) == 2:
+            grid_dims = (grid_dims[0], grid_dims[1], 1)
 
-        # Pass ONLY runtime arguments to C++ launcher
-        prepared_runtime_args = [
-            val.item() if isinstance(val, torch.Tensor) and val.ndim == 0 else val
-            for val in runtime_values
-        ]
-        self.kernel_cache[hash_id].launch(*prepared_runtime_args, grid_dims[0], grid_dims[1], grid_dims[2])
+        # Prepare arguments for PyBind11 C++ launch function
+        prepared_runtime_args = []
+        for val in runtime_values:
+            if isinstance(val, torch.Tensor):
+                if val.ndim == 0:
+                    prepared_runtime_args.append(val.item())
+                else:
+                    prepared_runtime_args.append(val)
+            else:
+                prepared_runtime_args.append(val)
+
+        # Launch Metal C++ extension kernel
+        self.kernel_cache[hash_id].launch(
+            *prepared_runtime_args, 
+            int(grid_dims[0]), 
+            int(grid_dims[1]), 
+            int(grid_dims[2])
+        )
 
 def jit(fn: Optional[T] = None) -> MiniJITFunction[T] | Callable[[T], MiniJITFunction[T]]:
     """
