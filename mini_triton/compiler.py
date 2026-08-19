@@ -7,8 +7,13 @@ BLOCK_SIZE = 1024
 
 
 class MSLVisitor(ast.NodeVisitor):
-    def __init__(self, arg_specs: list[ArgSpec]):
+    def __init__(self, arg_specs: list[ArgSpec], constexpr_values: dict):
         self.env = {}
+        for k, v in constexpr_values.items():
+            if isinstance(v, bool):
+                self.env[k] = "true" if v else "false"
+            else:
+                self.env[k] = str(v)
         self.pre_lines = []
         self.body_lines = []
         self.mask_expr = None
@@ -100,22 +105,29 @@ class MSLVisitor(ast.NodeVisitor):
 def generate_msl(
     tree: ast.Module,
     arg_specs: list[ArgSpec],
+    constexpr_values: dict[str, int | str | bool],
     kernel_name: str = "vector_add_kernel",
-    block_size: int = 1024,
 ) -> str:
     fn_def = tree.body[0]
     assert isinstance(fn_def, ast.FunctionDef), "Expected a FunctionDef node at top level"
 
-    visitor = MSLVisitor(arg_specs)
+    visitor = MSLVisitor(arg_specs, constexpr_values)
     visitor.visit(fn_def)
     body_lines = visitor.get_msl_body()
 
     signature = generate_msl_signature(arg_specs)
 
+    # Automatically generate #define macros for every constexpr parameter
+    defines = []
+    for k, v in constexpr_values.items():
+        val_str = "true" if v is True else "false" if v is False else str(v)
+        defines.append(f"#define {k} {val_str}")
+    defines_str = "\n".join(defines)
+
     return f"""#include <metal_stdlib>
 using namespace metal;
 
-#define BLOCK_SIZE {block_size}
+{defines_str}
 
 kernel void {kernel_name}(
 {signature}
@@ -128,11 +140,12 @@ kernel void {kernel_name}(
 def generate_objc_harness(
     msl_code: str,
     arg_specs: list[ArgSpec],
+    constexpr_values: dict[str, int | str | bool],
     kernel_name: str = "vector_add_kernel",
-    block_size: int = 1024,
 ) -> str:
     cpp_signature_args = []
     binding_statements = []
+    block_size = constexpr_values.get("BLOCK_SIZE", 1024)
 
     for spec in arg_specs:
         if spec.kind == "pointer":
@@ -200,7 +213,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
 """
 
 
-def compile_and_load_metal_kernel(
+def compile_kernel(
     cpp_source: str,
     kernel_name: str = "vector_add_kernel",
     verbose: bool = False,

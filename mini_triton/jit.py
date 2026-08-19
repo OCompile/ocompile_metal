@@ -1,8 +1,11 @@
+# mini_triton/jit.py
 import ast
 import inspect
 import hashlib  
+import torch
 from typing import Optional, TypeVar, Callable, Generic
 from mini_triton.compiler import compile_kernel
+from mini_triton.signature import get_kernel_param_types, build_signature
 
 T = TypeVar("T")
 
@@ -12,8 +15,11 @@ class MiniJITFunction(Generic[T]):
         #Parse the AST immediately upon decoration (The "JIT" phase)
         self.source_code = inspect.getsource(fn) # type: ignore
         self.tree = ast.parse(self.source_code)
+        self.fn_def = self.tree.body[0]
 
-        #a cache for kernels
+       # Parse runtime vs constexpr arg names from AST
+        self.runtime_names, self.constexpr_names = get_kernel_param_types(self.fn_def)
+        self.all_param_names = [a.arg for a in self.fn_def.args.args]
         self.kernel_cache = {}
 
 
@@ -21,8 +27,7 @@ class MiniJITFunction(Generic[T]):
     def __getitem__(self, grid) -> Callable[..., None]:
         """
         This is triggered when the user writes: my_kernel[grid]
-        We return a temporary function that remembers the grid size,
-        just like the real Triton!
+        We return a temporary function that remembers the grid size similar to Triton
         """
         def launcher(*args, **kwargs):
             return self.run(grid, *args, **kwargs)
@@ -35,19 +40,55 @@ class MiniJITFunction(Generic[T]):
 
         grid is not used yet
         """
-        tensor_x, tensor_y, tensor_out, n_elements = args
-        cache_key = f"{self.source_code}_{tensor_x.dtype}_{tensor_x.shape}_{n_elements}"
+        # 1. Map incoming *args and **kwargs to all named parameters
+        bound_args = {}
+        for name, val in zip(self.all_param_names[:len(args)], args):
+            bound_args[name] = val
+        bound_args.update(kwargs)
+
+        # 2. Split values into runtime inputs vs constexpr values
+        runtime_values = tuple(bound_args[name] for name in self.runtime_names)
+        constexpr_values = {name: bound_args[name] for name in self.constexpr_names if name in bound_args}
+                            
+        # 3. Build ArgSpecs ONLY for runtime parameters
+        arg_specs = build_signature(self.runtime_names, runtime_values)
+
+        #4. Include constexpr values in the Cache Key
+        cache_parts = [self.source_code]
+        for spec, val in zip(arg_specs, runtime_values):
+            if spec.kind == "pointer":
+                cache_parts.append(f"{spec.name}:{val.dtype}:{val.shape}")
+            else:
+                cache_parts.append(f"{spec.name}:{spec.kind}")
+
+        for k, v in sorted(constexpr_values.items()):
+            cache_parts.append(f"constexpr:{k}={v}")
+
+        cache_key = "_".join(cache_parts)
         hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
 
-        if hash_id in self.kernel_cache:
-            print('kernel in cache')
-            compiled_kernel = self.kernel_cache[hash_id]
-        else:
-            _, compiled_kernel = compile_kernel(cache_key, self.tree)
+        # 5. Fetch or Compile
+        if hash_id not in self.kernel_cache:
+            _, compiled_kernel = compile_kernel(
+                cache_key, 
+                self.tree, 
+                arg_specs, 
+                constexpr_values=constexpr_values,
+                func_name=self.fn.__name__
+            )
             self.kernel_cache[hash_id] = compiled_kernel
-        print("-> JIT: About to call compiled extension launch function...", flush=True)
-        compiled_kernel.launch(tensor_x, tensor_y, tensor_out, n_elements)
-        print("-> JIT: Call completed!", flush=True)
+
+        # 6. Normalize Grid & Launch
+        grid_dims = grid(constexpr_values) if callable(grid) else grid
+        if isinstance(grid_dims, int):
+            grid_dims = (grid_dims, 1, 1)
+
+        # Pass ONLY runtime arguments to C++ launcher
+        prepared_runtime_args = [
+            val.item() if isinstance(val, torch.Tensor) and val.ndim == 0 else val
+            for val in runtime_values
+        ]
+        self.kernel_cache[hash_id].launch(*prepared_runtime_args, grid_dims[0], grid_dims[1], grid_dims[2])
 
 def jit(fn: Optional[T] = None) -> MiniJITFunction[T] | Callable[[T], MiniJITFunction[T]]:
     """
