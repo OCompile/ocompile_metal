@@ -24,9 +24,9 @@ def main():
 
     print(f"Generated two random tensors of size {N:,} elements.")
 
-    grid = (1,)
+    grid = lambda meta: ((N + meta["BLOCK_SIZE"] - 1) // meta["BLOCK_SIZE"],)
     print(f"Invoking MiniJIT launcher with grid configuration: {grid}...")
-    vector_add[grid](cpu_x, cpu_y, cpu_out, N)
+    vector_add[grid](cpu_x, cpu_y, cpu_out, N, BLOCK_SIZE=1024)
 
     expected_out = cpu_x + cpu_y
 

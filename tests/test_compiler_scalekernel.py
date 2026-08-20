@@ -20,7 +20,7 @@ def main():
     cpu_scalar = torch.rand(())
     cpu_out = torch.zeros(N, dtype=torch.float32)
 
-    grid = (1,)
+    grid = lambda meta: ((N + meta["BLOCK_SIZE"] - 1) // meta["BLOCK_SIZE"],)
     scale_kernel[grid](cpu_x, cpu_out, cpu_scalar, N, BLOCK_SIZE=1024)
     expected_out = cpu_x * cpu_scalar
 
