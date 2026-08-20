@@ -1,110 +1,103 @@
 import ast
-import os
 import hashlib
+from mini_triton.signature import ArgSpec, generate_msl_signature
 from torch.utils.cpp_extension import load_inline
 
-BLOCK_SIZE = 1024
 
 class MSLVisitor(ast.NodeVisitor):
-    '''
-    Walks a kernel written in python and emits an MSL kernel body
-    '''
-    def __init__(self):
+    def __init__(self, arg_specs: list[ArgSpec], constexpr_values: dict):
         self.env = {}
+        for k, v in constexpr_values.items():
+            if isinstance(v, bool):
+                self.env[k] = "true" if v else "false"
+            else:
+                self.env[k] = str(v)
         self.pre_lines = []
         self.body_lines = []
         self.mask_expr = None
+        self.arg_names = {spec.name for spec in arg_specs}
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
-        self.args = [a.arg for a in node.args.args]
         for stmt in node.body:
             self.visit(stmt)
 
-    #Get Variables and Names
     def eval_expr(self, node) -> str:
         if isinstance(node, ast.Name):
-            if node.id in self.env:
-                return self.env[node.id]
-            if node.id in self.args:
-                return node.id
+            return self.env.get(node.id, node.id)
+
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return "true" if node.value else "false"
+            return str(node.value)
 
         if isinstance(node, ast.BinOp):
             lhs = self.eval_expr(node.left)
             rhs = self.eval_expr(node.right)
-            op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}[type(node.op)]
+            op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}[type(node.op)]
             return f"({lhs} {op} {rhs})"
 
         if isinstance(node, ast.Compare):
-            assert len(node.ops) == 1, "only single comparisons supported"
+            assert len(node.ops) == 1, "Only single comparisons supported"
             lhs = self.eval_expr(node.left)
             rhs = self.eval_expr(node.comparators[0])
-            op = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}[type(node.ops[0])]
+            op = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "=="}[type(node.ops[0])]
             return f"({lhs} {op} {rhs})"
 
         if isinstance(node, ast.Call):
             return self.eval_call(node)
 
-        raise NotImplementedError(f"unhandled expr node: {ast.dump(node)}") 
-    
+        raise NotImplementedError(f"Unhandled node type: {ast.dump(node)}")
+
     def _call_name(self, func_node) -> str:
-        # turns tl.program_id -> "tl.program_id"
         if isinstance(func_node, ast.Attribute):
             return f"{func_node.value.id}.{func_node.attr}"
+        return func_node.id
 
-    def _to_index_expr(self, ptr_plus_offset: str) -> str:
-        # "(x_ptr + offsets)" -> "x_ptr[offsets]"
-        inner = ptr_plus_offset
-        if inner.startswith("(") and inner.endswith(")"):
-            inner = inner[1:-1]
-        ptr, offset = [s.strip() for s in inner.split("+", 1)]
-        return f"{ptr}[{offset}]"
-
-    #Get Operators
     def eval_call(self, node: ast.Call) -> str:
         func_name = self._call_name(node.func)
 
         if func_name == "tl.program_id":
-            return "threadgroup_position_in_grid.x"
-        
+            # axis can arrive positionally (tl.program_id(0)) or as a
+            # keyword (tl.program_id(axis=0)) -- node.args only covers the
+            # first case, so fall back to node.keywords for the second.
+            if node.args:
+                axis_node = node.args[0]
+            else:
+                axis_node = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+            axis = axis_node.value if isinstance(axis_node, ast.Constant) else 0
+            axis_map = {0: "x", 1: "y", 2: "z"}
+            return f"threadgroup_position_in_grid.{axis_map[axis]}"
+
         if func_name == "tl.arange":
-            # tl.arange(0, BLOCK_SIZE) -> the per-thread lane index
             return "thread_index_in_threadgroup"
 
         if func_name == "tl.load":
-            ptr_expr = self.eval_expr(node.args[0])   # e.g. "(x_ptr + offsets)"
-            # ptr_expr already looks like "(x_ptr + offsets)" -> convert to indexing
-            return self._to_index_expr(ptr_expr)
+            ptr_expr = self.eval_expr(node.args[0])
+            return f"(*( {ptr_expr} ))"
 
-        raise NotImplementedError(f"unhandled call: {func_name}")
+        raise NotImplementedError(f"Unhandled function call: {func_name}")
 
-    #Statement Handling
     def visit_Assign(self, node: ast.Assign):
-        assert len(node.targets) == 1
         target = node.targets[0].id
-        value_expr = self.eval_expr(node.value)
-        self.env[target] = value_expr
+        val = self.eval_expr(node.value)
+        self.env[target] = val
 
-        if target == "offsets" and "block_start" in self.env:
-            self.pre_lines.append(f"uint {target} = {value_expr};")
-        elif target == "mask":
-            self.mask_expr = value_expr
-        elif target in ("pid", "block_start"):
-            self.pre_lines.append(f"uint {target} = {value_expr};")
-        # x, y are load results -- no line needed, they're inlined at use site
+        if target == "mask":
+            self.mask_expr = val
+        else:
+            # Let MSL infer the type dynamically (handles floats, ints, bools, etc.)
+            self.pre_lines.append(f"auto {target} = {val};")
 
     def visit_Expr(self, node: ast.Expr):
-        # top-level call, e.g. tl.store(out_ptr + offsets, x + y, mask=mask)
+        if not isinstance(node.value, ast.Call):
+            return
         call = node.value
         func_name = self._call_name(call.func)
         if func_name == "tl.store":
             ptr_expr = self.eval_expr(call.args[0])
-            index_expr = self._to_index_expr(ptr_expr)
-            value_expr = self.eval_expr(call.args[1])
-            self.body_lines.append(f"{index_expr} = {value_expr};")
-        else:
-            raise NotImplementedError(f"unhandled top-level call: {func_name}")
+            val_expr = self.eval_expr(call.args[1])
+            self.body_lines.append(f"*( {ptr_expr} ) = {val_expr};")
 
-    #Get Metal Shading Language
     def get_msl_body(self) -> str:
         lines = list(self.pre_lines)
         if self.mask_expr:
@@ -113,103 +106,152 @@ class MSLVisitor(ast.NodeVisitor):
         else:
             lines.extend(self.body_lines)
         return "\n    ".join(lines)
-       
-MSL_KERNEL_TEMPLATE = """
-#include <metal_stdlib>
+
+
+def generate_msl(
+    tree: ast.Module,
+    arg_specs: list[ArgSpec],
+    constexpr_values: dict[str, int | str | bool],
+    kernel_name: str = "vector_add_kernel",
+) -> str:
+    fn_def = tree.body[0]
+    assert isinstance(fn_def, ast.FunctionDef), "Expected a FunctionDef node at top level"
+
+    visitor = MSLVisitor(arg_specs, constexpr_values)
+    visitor.visit(fn_def)
+    body_lines = visitor.get_msl_body()
+
+    signature = generate_msl_signature(arg_specs)
+
+    # Automatically generate #define macros for every constexpr parameter
+    defines = []
+    for k, v in constexpr_values.items():
+        val_str = "true" if v is True else "false" if v is False else str(v)
+        defines.append(f"#define {k} {val_str}")
+    defines_str = "\n".join(defines)
+
+    return f"""#include <metal_stdlib>
 using namespace metal;
-#define BLOCK_SIZE {block_size}
+
+{defines_str}
+
 kernel void {kernel_name}(
-    device const float* x_ptr     [[buffer(0)]],
-    device const float* y_ptr     [[buffer(1)]],
-    device float* out_ptr         [[buffer(2)]],
-    device const int& n_elements  [[buffer(3)]],
-    uint3 threadgroup_position_in_grid  [[threadgroup_position_in_grid]],
-    uint thread_index_in_threadgroup    [[thread_index_in_threadgroup]]
+{signature}
 ) {{
-    {body}
+    {body_lines}
 }}
 """
 
-def generate_msl(tree: ast.Module, kernel_name: str = "vector_add_kernel") -> str:
-    fn_def = tree.body[0]
-    assert isinstance(fn_def, ast.FunctionDef)
-    visitor = MSLVisitor()
-    visitor.visit(fn_def)
-    body = visitor.get_msl_body()
-    return MSL_KERNEL_TEMPLATE.format(
-        kernel_name=kernel_name,
-        body=body,
-        block_size=BLOCK_SIZE,   # the module-level constant already defined at the top of compiler.py
-    )
 
+def generate_objc_harness(
+    msl_code: str,
+    arg_specs: list[ArgSpec],
+    constexpr_values: dict[str, int | str | bool],
+    kernel_name: str = "vector_add_kernel",
+) -> str:
+    cpp_signature_args = []
+    binding_statements = []
+    block_size = constexpr_values.get("BLOCK_SIZE", 1024)
 
-CPP_HARNESS_TEMPLATE = """
-#include <torch/extension.h>
+    for spec in arg_specs:
+        if spec.kind == "pointer":
+            cpp_signature_args.append(f"torch::Tensor {spec.name}")
+            binding_statements.append(f"""
+        auto {spec.name}_contig = {spec.name}.contiguous();
+        id<MTLBuffer> buf_{spec.name} = [device newBufferWithBytesNoCopy:{spec.name}_contig.data_ptr()
+                                                                 length:{spec.name}_contig.nbytes()
+                                                                options:MTLResourceStorageModeShared
+                                                            deallocator:nil];
+        [encoder setBuffer:buf_{spec.name} offset:0 atIndex:{spec.index}];""")
+        elif spec.kind == "scalar_bool":
+            cpp_signature_args.append(f"bool {spec.name}")
+            binding_statements.append(f"        [encoder setBytes:&{spec.name} length:sizeof(bool) atIndex:{spec.index}];")
+        elif spec.kind == "scalar_int":
+            cpp_signature_args.append(f"int {spec.name}")
+            binding_statements.append(f"        [encoder setBytes:&{spec.name} length:sizeof(int) atIndex:{spec.index}];")
+        elif spec.kind == "scalar_float":
+            cpp_signature_args.append(f"float {spec.name}")
+            binding_statements.append(f"        [encoder setBytes:&{spec.name} length:sizeof(float) atIndex:{spec.index}];")
+
+    cpp_signature_args.extend(["int grid_x", "int grid_y", "int grid_z"])
+
+    return f"""#include <torch/extension.h>
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <iostream>
-#include <cstring>
 
 static NSString *shaderSource = [NSString stringWithUTF8String:R"MSL(
-{msl_source}
+{msl_code}
 )MSL"];
 
-void launch(torch::Tensor x, torch::Tensor y, torch::Tensor out, int n_elements) {{
+void launch({", ".join(cpp_signature_args)}) {{
     @autoreleasepool {{
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
         NSError *error = nil;
+        
         id<MTLLibrary> library = [device newLibraryWithSource:shaderSource options:nil error:&error];
         if (!library) {{
-            std::cerr << "METAL COMPILATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n" << std::flush;
+            std::cerr << "METAL COMPILATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n";
             return;
         }}
-        id<MTLFunction> function = [library newFunctionWithName:@"vector_add_kernel"];
+        
+        id<MTLFunction> function = [library newFunctionWithName:@"{kernel_name}"];
         id<MTLComputePipelineState> pipelineState = [device newComputePipelineStateWithFunction:function error:&error];
 
         id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
         [encoder setComputePipelineState:pipelineState];
 
-        auto x_contig = x.contiguous();
-        auto y_contig = y.contiguous();
-        auto out_contig = out.contiguous();
-        size_t buffer_size = x_contig.numel() * sizeof(float);
+{"\n".join(binding_statements)}
 
-        id<MTLBuffer> bufX = [device newBufferWithBytes:x_contig.data_ptr<float>() length:buffer_size options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufY = [device newBufferWithBytes:y_contig.data_ptr<float>() length:buffer_size options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufOut = [device newBufferWithLength:buffer_size options:MTLResourceStorageModeShared];
-
-        [encoder setBuffer:bufX offset:0 atIndex:0];
-        [encoder setBuffer:bufY offset:0 atIndex:1];
-        [encoder setBuffer:bufOut offset:0 atIndex:2];
-        [encoder setBytes:&n_elements length:sizeof(int) atIndex:3];
-
-        int block_size = {block_size};
-        int num_blocks = (n_elements + block_size - 1) / block_size;
-        [encoder dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(block_size, 1, 1)];
+        [encoder dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
+                threadsPerThreadgroup:MTLSizeMake({block_size}, 1, 1)];
         [encoder endEncoding];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
-
-        memcpy(out_contig.data_ptr<float>(), [bufOut contents], buffer_size);
-        if (!out.is_contiguous()) {{ out.copy_(out_contig); }}
     }}
 }}
 """
+# NB: no PYBIND11_MODULE block here on purpose -- compile_kernel() passes
+# functions=["launch"] to load_inline, which generates its own pybind11
+# binding wrapper automatically. Writing one here too caused clang to see
+# PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) defined twice.
 
-def compile_kernel(cache_key: str, tree: ast.Module):
-    hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
-    msl_source = generate_msl(tree)
-    print("=== GENERATED MSL ===")
-    print(msl_source)
-    print("======================")
 
-    full_cpp = CPP_HARNESS_TEMPLATE.format(msl_source=msl_source, block_size=BLOCK_SIZE)
-    compiled_extension = load_inline(
-        name=f"inline_metal_{hash_id}",
-        cpp_sources=[full_cpp],
+def compile_kernel(
+    cpp_source: str,
+    kernel_name: str = "vector_add_kernel",
+    verbose: bool = False,
+):
+    """
+    JIT-compiles an Objective-C++ Metal harness using PyTorch's cpp_extension loader.
+    """
+    src_hash = hashlib.md5(cpp_source.encode("utf-8")).hexdigest()[:8]
+    module_name = f"metal_{kernel_name}_{src_hash}"
+
+    extra_cflags = [
+        "-O3",
+        "-std=c++17",
+        "-fobjc-arc",
+        "-x", "objective-c++",
+    ]
+
+    extra_ldflags = [
+        "-framework",
+        "Metal",
+        "-framework",
+        "Foundation",
+    ]
+
+    module = load_inline(
+        name=module_name,
+        cpp_sources=[cpp_source],
         functions=["launch"],
-        extra_cflags=["-x objective-c++", "-framework Metal -framework Foundation"],
+        extra_cflags=extra_cflags,
+        extra_ldflags=extra_ldflags,
+        with_cuda=False,
+        verbose=verbose,
     )
-    return hash_id, compiled_extension
+
+    return module
