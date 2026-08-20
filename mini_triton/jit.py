@@ -4,7 +4,7 @@ import inspect
 import hashlib  
 import torch
 from typing import Optional, TypeVar, Callable, Generic
-from mini_triton.compiler import compile_kernel
+from mini_triton.compiler import compile_kernel, generate_msl, generate_objc_harness
 from mini_triton.signature import get_kernel_param_types, build_signature
 
 T = TypeVar("T")
@@ -63,19 +63,17 @@ class MiniJITFunction(Generic[T]):
 
         # 5. Fetch or Compile
         if hash_id not in self.kernel_cache:
-            _, compiled_kernel = compile_kernel(
-                cache_key, 
-                self.tree, 
-                arg_specs, 
-                constexpr_values=constexpr_values,
-                func_name=self.fn.__name__
-            )
+            msl_code = generate_msl(self.tree, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
+            cpp_source = generate_objc_harness(msl_code, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
+            compiled_kernel = compile_kernel(cpp_source, kernel_name=self.fn.__name__)
             self.kernel_cache[hash_id] = compiled_kernel
 
         # 6. Normalize Grid & Launch
         grid_dims = grid(constexpr_values) if callable(grid) else grid
         if isinstance(grid_dims, int):
             grid_dims = (grid_dims, 1, 1)
+        elif len(grid_dims) == 1:
+            grid_dims = (grid_dims[0], 1, 1)
         elif len(grid_dims) == 2:
             grid_dims = (grid_dims[0], grid_dims[1], 1)
 

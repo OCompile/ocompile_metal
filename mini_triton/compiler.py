@@ -3,8 +3,6 @@ import hashlib
 from mini_triton.signature import ArgSpec, generate_msl_signature
 from torch.utils.cpp_extension import load_inline
 
-BLOCK_SIZE = 1024
-
 
 class MSLVisitor(ast.NodeVisitor):
     def __init__(self, arg_specs: list[ArgSpec], constexpr_values: dict):
@@ -59,7 +57,14 @@ class MSLVisitor(ast.NodeVisitor):
         func_name = self._call_name(node.func)
 
         if func_name == "tl.program_id":
-            axis = node.args[0].value if isinstance(node.args[0], ast.Constant) else 0
+            # axis can arrive positionally (tl.program_id(0)) or as a
+            # keyword (tl.program_id(axis=0)) -- node.args only covers the
+            # first case, so fall back to node.keywords for the second.
+            if node.args:
+                axis_node = node.args[0]
+            else:
+                axis_node = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+            axis = axis_node.value if isinstance(axis_node, ast.Constant) else 0
             axis_map = {0: "x", 1: "y", 2: "z"}
             return f"threadgroup_position_in_grid.{axis_map[axis]}"
 
@@ -206,11 +211,11 @@ void launch({", ".join(cpp_signature_args)}) {{
         [commandBuffer waitUntilCompleted];
     }}
 }}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
-    m.def("launch", &launch, "Metal Kernel Launcher");
-}}
 """
+# NB: no PYBIND11_MODULE block here on purpose -- compile_kernel() passes
+# functions=["launch"] to load_inline, which generates its own pybind11
+# binding wrapper automatically. Writing one here too caused clang to see
+# PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) defined twice.
 
 
 def compile_kernel(
@@ -228,6 +233,7 @@ def compile_kernel(
         "-O3",
         "-std=c++17",
         "-fobjc-arc",
+        "-x", "objective-c++",
     ]
 
     extra_ldflags = [

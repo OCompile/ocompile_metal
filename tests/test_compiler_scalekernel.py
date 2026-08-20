@@ -21,7 +21,7 @@ def main():
     cpu_out = torch.zeros(N, dtype=torch.float32)
 
     grid = (1,)
-    scale_kernel[grid](cpu_x, cpu_out, cpu_scalar, N)
+    scale_kernel[grid](cpu_x, cpu_out, cpu_scalar, N, BLOCK_SIZE=1024)
     expected_out = cpu_x * cpu_scalar
 
     print("Verifying GPU mathematical accuracy against PyTorch...")
