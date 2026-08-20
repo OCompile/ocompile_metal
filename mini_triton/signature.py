@@ -45,21 +45,23 @@ class ArgSpec:
             raise ValueError(f"Unknown ArgSpec kind: {self.kind}")
 
 
-def get_kernel_param_types(fn_def: ast.FunctionDef) -> tuple[list[str], dict[str, str]]:
-    """
-    Parses function AST to separate runtime parameters from tl.constexpr annotations.
-    """
+def get_kernel_param_types(fn_def: ast.FunctionDef) -> tuple[list[str], list[str]]:
     runtime_arg_names = []
     constexpr_arg_names = []
 
     for a in fn_def.args.args:
         is_constexpr = False
+        
+        # 1. Check for explicit AST type annotation (: tl.constexpr)
         if a.annotation is not None:
-            # Matches type annotations like `tl.constexpr` or `constexpr`
             if isinstance(a.annotation, ast.Attribute) and a.annotation.attr == "constexpr":
                 is_constexpr = True
             elif isinstance(a.annotation, ast.Name) and a.annotation.id == "constexpr":
                 is_constexpr = True
+        
+        # 2. Fallback heuristic: Treat ALL_CAPS parameter names as constexpr
+        elif a.arg.isupper():
+            is_constexpr = True
 
         if is_constexpr:
             constexpr_arg_names.append(a.arg)

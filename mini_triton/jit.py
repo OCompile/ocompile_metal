@@ -33,7 +33,7 @@ class MiniJITFunction(Generic[T]):
             return self.run(grid, *args, **kwargs)
         return launcher
 
-def run(self, grid, *args, **kwargs):
+    def run(self, grid, *args, **kwargs):
         # 1. Map incoming *args and **kwargs to all named parameters
         bound_args = {}
         for name, val in zip(self.all_param_names[:len(args)], args):
@@ -43,7 +43,7 @@ def run(self, grid, *args, **kwargs):
         # 2. Split values into runtime inputs vs constexpr values
         runtime_values = tuple(bound_args[name] for name in self.runtime_names)
         constexpr_values = {name: bound_args[name] for name in self.constexpr_names if name in bound_args}
-                            
+
         # 3. Build ArgSpecs ONLY for runtime parameters
         arg_specs = build_signature(self.runtime_names, runtime_values)
 
