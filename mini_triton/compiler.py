@@ -85,7 +85,8 @@ class MSLVisitor(ast.NodeVisitor):
         if target == "mask":
             self.mask_expr = val
         else:
-            self.pre_lines.append(f"uint {target} = {val};")
+            # Let MSL infer the type dynamically (handles floats, ints, bools, etc.)
+            self.pre_lines.append(f"auto {target} = {val};")
 
     def visit_Expr(self, node: ast.Expr):
         if not isinstance(node.value, ast.Call):
