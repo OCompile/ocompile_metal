@@ -25,3 +25,6 @@ def load(ptr, mask=None):
 
 def store(ptr, value, mask=None):
     raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
+
+def zeros(shape, dtype):
+    raise NotImplementedError()
