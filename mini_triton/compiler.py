@@ -85,8 +85,59 @@ class MSLVisitor(ast.NodeVisitor):
         if target == "mask":
             self.mask_expr = val
         else:
-            # Let MSL infer the type dynamically (handles floats, ints, bools, etc.)
-            self.pre_lines.append(f"auto {target} = {val};")
+            # Emit 'auto' only on the first declaration to avoid redefinition errors
+            if target not in getattr(self, "declared_vars", set()):
+                if not hasattr(self, "declared_vars"):
+                    self.declared_vars = set()
+                self.declared_vars.add(target)
+                self.body_lines.append(f"auto {target} = {val};")
+            else:
+                self.body_lines.append(f"{target} = {val};")
+
+    def visit_AugAssign(self, node: ast.AugAssign):
+        """Handles statements like `acc += tl.load(...)`"""
+        target = node.target.id
+        val = self.eval_expr(node.value)
+        op_map = {ast.Add: "+=", ast.Sub: "-=", ast.Mult: "*=", ast.Div: "/="}
+        op_str = op_map[type(node.op)]
+        self.body_lines.append(f"{target} {op_str} {val};")
+
+    def visit_For(self, node: ast.For):
+        """Handles `for i in range(start, stop):` loops."""
+        iter_target = node.target.id
+
+        # Verify loop from: range(start, stop)
+        assert isinstance(node.iter, ast.Call), "Loop iterator must be a call to range()"
+        assert self._call_name(node.iter.func) in ("range", "tl.range"), "Only range() loops supported"
+
+        args = node.iter.args
+        if len(args) == 1:
+            start_str = "0"
+            stop_str = self.eval_expr(args[0])
+            step_str = "1"
+        elif len(args) == 2:
+            start_str = self.eval_expr(args[0])
+            stop_str = self.eval_expr(args[1])
+            step_str = "1"
+        elif len(args) == 3:
+            start_str = self.eval_expr(args[0])
+            stop_str = self.eval_expr(args[1])
+            step_str = self.eval_expr(args[2])
+
+        self.body_lines.append(f"for (int {iter_target} = {start_str}; {iter_target} < {stop_str}; {iter_target} += {step_str}) {{")
+        
+        # Save outer scope lines and emit inner loop body
+        outer_body_lines = self.body_lines
+        self.body_lines = []
+        
+        for stmt in node.body:
+            self.visit(stmt)
+            
+        inner_lines = [f"    {line}" for line in self.body_lines]
+        outer_body_lines.extend(inner_lines)
+        outer_body_lines.append("}")
+        
+        self.body_lines = outer_body_lines
 
     def visit_Expr(self, node: ast.Expr):
         if not isinstance(node.value, ast.Call):
