@@ -28,6 +28,8 @@ class MSLVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
                 return "true" if node.value else "false"
+            elif isinstance(node.value, float):
+                return f"{node.value}f"  # Force MSL float literal
             return str(node.value)
 
         if isinstance(node, ast.BinOp):
@@ -85,14 +87,8 @@ class MSLVisitor(ast.NodeVisitor):
         if target == "mask":
             self.mask_expr = val
         else:
-            # Emit 'auto' only on the first declaration to avoid redefinition errors
-            if target not in getattr(self, "declared_vars", set()):
-                if not hasattr(self, "declared_vars"):
-                    self.declared_vars = set()
-                self.declared_vars.add(target)
-                self.body_lines.append(f"auto {target} = {val};")
-            else:
-                self.body_lines.append(f"{target} = {val};")
+            # Let MSL infer the type dynamically (handles floats, ints, bools, etc.)
+            self.body_lines.append(f"auto {target} = {val};")
 
     def visit_AugAssign(self, node: ast.AugAssign):
         """Handles statements like `acc += tl.load(...)`"""
@@ -101,6 +97,7 @@ class MSLVisitor(ast.NodeVisitor):
         op_map = {ast.Add: "+=", ast.Sub: "-=", ast.Mult: "*=", ast.Div: "/="}
         op_str = op_map[type(node.op)]
         self.body_lines.append(f"{target} {op_str} {val};")
+        self.env[target] = target
 
     def visit_For(self, node: ast.For):
         """Handles `for i in range(start, stop):` loops."""
