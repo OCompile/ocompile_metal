@@ -59,10 +59,6 @@ def get_kernel_param_types(fn_def: ast.FunctionDef) -> tuple[list[str], list[str
             elif isinstance(a.annotation, ast.Name) and a.annotation.id == "constexpr":
                 is_constexpr = True
         
-        # 2. Fallback heuristic: Treat ALL_CAPS parameter names as constexpr
-        elif a.arg.isupper():
-            is_constexpr = True
-
         if is_constexpr:
             constexpr_arg_names.append(a.arg)
         else:
