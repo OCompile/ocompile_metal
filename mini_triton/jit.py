@@ -63,7 +63,13 @@ class MiniJITFunction(Generic[T]):
 
         # 5. Fetch or Compile
         if hash_id not in self.kernel_cache:
-            msl_code = generate_msl(self.tree, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
+            msl_code, dispatch_override = generate_msl(self.tree, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
+            if dispatch_override:
+                # A special-cased codegen path (e.g. the parallel reduction
+                # template) needs a specific launch config -- merge it in so
+                # generate_objc_harness's BLOCK_SIZE-driven threadsPerThreadgroup
+                # actually matches what the generated kernel body assumes.
+                constexpr_values = {**constexpr_values, **dispatch_override}
             cpp_source = generate_objc_harness(msl_code, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
             compiled_kernel = compile_kernel(cpp_source, kernel_name=self.fn.__name__)
             self.kernel_cache[hash_id] = compiled_kernel

@@ -156,14 +156,124 @@ class MSLVisitor(ast.NodeVisitor):
         return "\n    ".join(lines)
 
 
+# Pragmatic special case, not a general mechanism: recognize the specific
+# shape `acc = 0; for i in range(a, b): acc += tl.load(ptr + i); tl.store(out, acc)`
+# and emit a real parallel SIMD-group reduction instead of walking it through
+# the generic per-statement codegen, which would produce a single-thread
+# sequential sum (or worse: every dispatched thread redundantly repeating it).
+# A real `tl.sum()` primitive belongs here eventually -- this hand-matches
+# the one shape that exists today so `vector_sum_kernel` stops wasting the
+# GPU, without blocking on designing that generalization first.
+REDUCTION_THREADS_PER_THREADGROUP = 64
+REDUCTION_SIMD_GROUPS = REDUCTION_THREADS_PER_THREADGROUP // 32
+
+
+def _match_scalar_reduction(fn_def: ast.FunctionDef) -> dict | None:
+    body = fn_def.body
+    if len(body) != 3:
+        return None
+    init, loop, store = body
+
+    # 1. `acc = 0` (or `0.0`)
+    if not (isinstance(init, ast.Assign) and len(init.targets) == 1
+            and isinstance(init.targets[0], ast.Name)):
+        return None
+    acc_name = init.targets[0].id
+    if not (isinstance(init.value, ast.Constant) and init.value.value in (0, 0.0)):
+        return None
+
+    # 2. `for i in range(a, b): acc += tl.load(ptr + i)`
+    if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+            and len(loop.body) == 1):
+        return None
+    loop_var = loop.target.id
+    aug = loop.body[0]
+    if not (isinstance(aug, ast.AugAssign) and isinstance(aug.op, ast.Add)
+            and isinstance(aug.target, ast.Name) and aug.target.id == acc_name
+            and isinstance(aug.value, ast.Call)):
+        return None
+    call_func = aug.value.func
+    if not (isinstance(call_func, ast.Attribute) and call_func.attr == "load"):
+        return None
+    ptr_arg = aug.value.args[0] if aug.value.args else None
+    if not (isinstance(ptr_arg, ast.BinOp) and isinstance(ptr_arg.op, ast.Add)
+            and isinstance(ptr_arg.left, ast.Name) and isinstance(ptr_arg.right, ast.Name)
+            and ptr_arg.right.id == loop_var):
+        return None
+    ptr_name = ptr_arg.left.id
+
+    if len(loop.iter.args) != 2 or not isinstance(loop.iter.args[1], ast.Name):
+        return None
+    bound_name = loop.iter.args[1].id
+
+    # 3. `tl.store(out_ptr, acc)`
+    if not (isinstance(store, ast.Expr) and isinstance(store.value, ast.Call)):
+        return None
+    store_func = store.value.func
+    if not (isinstance(store_func, ast.Attribute) and store_func.attr == "store"):
+        return None
+    store_args = store.value.args
+    if not (len(store_args) == 2 and isinstance(store_args[0], ast.Name)
+            and isinstance(store_args[1], ast.Name) and store_args[1].id == acc_name):
+        return None
+
+    return {"ptr_name": ptr_name, "out_name": store_args[0].id, "bound_name": bound_name}
+
+
+def _generate_reduction_msl(match: dict, kernel_name: str, arg_specs: list[ArgSpec]) -> str:
+    buf_params = ",\n".join(
+        f"    {spec.msl_decl} {spec.name} [[buffer({spec.index})]]" for spec in arg_specs
+    )
+    return f"""#include <metal_stdlib>
+using namespace metal;
+
+kernel void {kernel_name}(
+{buf_params},
+    uint tid [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {{
+    float thread_sum = 0.0f;
+    for (int i = tid; i < {match['bound_name']}; i += {REDUCTION_THREADS_PER_THREADGROUP}) {{
+        thread_sum += {match['ptr_name']}[i];
+    }}
+
+    float simd_total = simd_sum(thread_sum);
+
+    threadgroup float shared_sums[{REDUCTION_SIMD_GROUPS}];
+    if (simd_lane == 0) {{
+        shared_sums[simd_group] = simd_total;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {{
+        float final_sum = 0.0f;
+        for (uint g = 0; g < {REDUCTION_SIMD_GROUPS}; ++g) {{
+            final_sum += shared_sums[g];
+        }}
+        *{match['out_name']} = final_sum;
+    }}
+}}
+"""
+
+
 def generate_msl(
     tree: ast.Module,
     arg_specs: list[ArgSpec],
     constexpr_values: dict[str, int | str | bool],
     kernel_name: str = "vector_add_kernel",
-) -> str:
+) -> tuple[str, dict | None]:
+    """Returns (msl_code, dispatch_override). dispatch_override is None unless
+    a special-cased pattern (currently just the scalar reduction above) needs
+    a specific launch configuration different from the normal BLOCK_SIZE-driven
+    default -- see generate_objc_harness / jit.py's run()."""
     fn_def = tree.body[0]
     assert isinstance(fn_def, ast.FunctionDef), "Expected a FunctionDef node at top level"
+
+    reduction_match = _match_scalar_reduction(fn_def)
+    if reduction_match is not None:
+        msl_code = _generate_reduction_msl(reduction_match, kernel_name, arg_specs)
+        return msl_code, {"BLOCK_SIZE": REDUCTION_THREADS_PER_THREADGROUP}
 
     visitor = MSLVisitor(arg_specs, constexpr_values)
     visitor.visit(fn_def)
@@ -178,7 +288,7 @@ def generate_msl(
         defines.append(f"#define {k} {val_str}")
     defines_str = "\n".join(defines)
 
-    return f"""#include <metal_stdlib>
+    msl_code = f"""#include <metal_stdlib>
 using namespace metal;
 
 {defines_str}
@@ -189,6 +299,7 @@ kernel void {kernel_name}(
     {body_lines}
 }}
 """
+    return msl_code, None
 
 
 def generate_objc_harness(
