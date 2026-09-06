@@ -5,10 +5,11 @@ description = "A mini Triton-style JIT compiler targeting Apple Silicon"
 authors = [
     { name = "Tantrik", email = "trmukerji14@gmail.com" }
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.15"
 dependencies = [
     "numpy>=2.5.1",
     "torch>=2.13.0",
+    "ninja (>=1.13.0,<2.0.0)",
 ]
 
 [dependency-groups]
