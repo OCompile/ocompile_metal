@@ -6,10 +6,9 @@ from mini_triton.jit import jit
 @jit
 def matvec_add_kernel(
     A_ptr, x_ptr, B_ptr,
-    M, N,
+    M, N, x_length,
     stride_am, stride_an,  # Row-major matrix strides
     stride_x,
-    stride_y,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -17,10 +16,11 @@ def matvec_add_kernel(
     pid = tl.program_id(axis=0)
 
     # Range of rows processed by this program block
-    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    block_start = pid * BLOCK_M
+    offs_m = (block_start + tl.arange(0, BLOCK_M)) % M
     offs_n = tl.arange(0, BLOCK_N)
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    
 
     for n_start in range(0, N, BLOCK_N):
         cols = n_start + offs_n
@@ -28,19 +28,17 @@ def matvec_add_kernel(
 
         #2D Mask
         mask_2d = mask_m[:, None] & mask_n[None, :]
-
-        A_ptrs = A_ptr + (offs_m[:, None] * stride_am + cols[None, :] * stride_an)
+        offset = offs_m[:, None] * stride_am + cols[None, :] * stride_an
+        A_ptrs = A_ptr + offset
         x_ptrs = x_ptr + (cols * stride_x)
 
 
         A_vals = tl.load(A_ptrs, mask=mask_2d)
         x_vals = tl.load(x_ptrs, mask=mask_n)
 
-        acc += A_vals + x_vals[:,None]
-    
-    B_ptrs = B_ptr + + (offs_m * stride_y)
-    tl.store(B_ptrs, acc, mask=mask_m)
-
+        A_n = A_vals + x_vals
+        tl.store(B_ptr + offset, A_n,mask=mask_2d)
+   
 
 def main():
     print("test starting")
@@ -54,7 +52,7 @@ def main():
 
     grid = lambda meta: ((N + meta["BLOCK_SIZE"] - 1) // meta["BLOCK_SIZE"],)
 
-    matvec_add_kernel[grid](cpu_A, cpu_x, cpu_out_B, N,N, cpu_A.stride(0), cpu_x.stride(0),1,1,N,N)
+    matvec_add_kernel[grid](cpu_A, cpu_x, cpu_out_B, N,N, N, cpu_A.stride(0), cpu_A.stride(1), cpu_x.stride(0),N,N)
     
 
     torch_output = cpuA + cpu_x
