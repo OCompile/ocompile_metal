@@ -75,6 +75,10 @@ class MSLVisitor(ast.NodeVisitor):
             ptr_expr = self.eval_expr(node.args[0])
             return f"(*( {ptr_expr} ))"
 
+        if func_name in ("tl.sum", "standard.sum"):
+            arg_expr = self.eval_expr(node.args[0])
+            return f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, simd_lane, simd_group)"
+
         raise NotImplementedError(f"Unhandled function call: {func_name}")
 
     def visit_Assign(self, node: ast.Assign):
