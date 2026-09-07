@@ -4,11 +4,13 @@ from mini_triton.jit import jit
 
 
 @jit
-def vector_sum_kernel(x_ptr, out_ptr, n_elements):
-    acc = 0.0
-    for i in range(0, n_elements):
-        acc += tl.load(x_ptr + i)
-    tl.store(out_ptr, acc)
+def vector_sum_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    total = tl.sum(x, axis=0)
+    if tl.program_id(0) == 0:
+        tl.store(out_ptr, total)
 
 
 def main():
