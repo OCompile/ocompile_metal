@@ -17,7 +17,18 @@ class MSLVisitor(ast.NodeVisitor):
         self.body_lines = []
         self.mask_expr = None
         self.arg_names = {spec.name for spec in arg_specs}
+        self.arg_specs = arg_specs 
         self.uses_reduction = False
+        self.kernel_args = self.get_kernel_args()
+
+    def get_kernel_args(self):
+        args = [f"{spec.msl_decl} {spec.name} [[buffer({spec.index})]]" for spec in self.arg_specs]
+        args.append("uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]")
+        args.append("uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]")
+        if self.uses_reduction:
+            args.append("uint simd_lane [[thread_index_in_simdgroup]]")
+            args.append("uint simd_group [[simdgroup_index_in_threadgroup]]")
+        return ",\n        ".join(args)
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         for stmt in node.body:
@@ -114,7 +125,11 @@ class MSLVisitor(ast.NodeVisitor):
         return "\n    ".join(lines)
 
 
-def generate_msl(fn_def, arg_specs, constexpr_values):
+def generate_msl(
+    fn_def: ast.FunctionDef,
+    arg_specs: list[ArgSpec],
+    constexpr_values: dict[str, int | str | bool],
+) -> str:
     visitor = MSLVisitor(arg_specs, constexpr_values)
     visitor.visit(fn_def)
 
@@ -128,7 +143,7 @@ def generate_msl(fn_def, arg_specs, constexpr_values):
         else ""
     )
 
-    body = "\n".join(visitor.body_lines)
+    body = visitor.get_msl_body()
 
     # String concatenation produces the final full MSL C++ code string
     msl_code = f"""{header}
