@@ -117,5 +117,7 @@ def generate_msl_signature(specs: list[ArgSpec]) -> str:
         
     # Append thread indexing intrinsics
     lines.append("    uint3 threadgroup_position_in_grid  [[threadgroup_position_in_grid]],")
-    lines.append("    uint thread_index_in_threadgroup    [[thread_index_in_threadgroup]]")
+    lines.append("    uint thread_index_in_threadgroup    [[thread_index_in_threadgroup]],")
+    lines.append("    uint simd_lane                     [[thread_index_in_simdgroup]],")
+    lines.append("    uint simd_group                    [[simdgroup_index_in_threadgroup]]")
     return "\n".join(lines)

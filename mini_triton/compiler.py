@@ -2,6 +2,7 @@ import ast
 import hashlib
 from mini_triton.signature import ArgSpec, generate_msl_signature
 from torch.utils.cpp_extension import load_inline
+from mini_triton.runtime_msl import MSL_HEADER
 
 
 class MSLVisitor(ast.NodeVisitor):
@@ -84,7 +85,7 @@ class MSLVisitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign):
         target = node.targets[0].id
         val = self.eval_expr(node.value)
-        self.env[target] = val
+        self.env[target] = target
 
         if target == "mask":
             self.mask_expr = val
@@ -134,8 +135,7 @@ def generate_msl(
         defines.append(f"#define {k} {val_str}")
     defines_str = "\n".join(defines)
 
-    return f"""#include <metal_stdlib>
-using namespace metal;
+    return f"""{MSL_HEADER}
 
 {defines_str}
 
