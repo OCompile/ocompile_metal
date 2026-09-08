@@ -11,7 +11,7 @@ def reduce_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     tl.store(out_ptr + pid, s)
 
 
-def main():
+def test_reduce_kernel():
     print("test starting")
     N = 256
     BLOCK_SIZE = 64
@@ -26,15 +26,12 @@ def main():
     expected = cpu_x.view(num_blocks, BLOCK_SIZE).sum(dim=1)
 
     print("Verifying GPU mathematical accuracy against PyTorch...")
-    if torch.allclose(cpu_out, expected, atol=1e-3):
-        print("   Per-block sums check out:")
-        for i in range(num_blocks):
-            print(f"   Block {i}: GPU {cpu_out[i].item():.4f} | Expected {expected[i].item():.4f}")
-    else:
-        print("Numerical mismatch encountered between GPU and PyTorch.")
-        print("   GPU:     ", cpu_out)
-        print("   Expected:", expected)
+    for i in range(num_blocks):
+        print(f"   Block {i}: GPU {cpu_out[i].item():.4f} | Expected {expected[i].item():.4f}")
+    assert torch.allclose(cpu_out, expected, atol=1e-3), (
+        f"Numerical mismatch encountered between GPU and PyTorch.\nGPU:     {cpu_out}\nExpected:{expected}"
+    )
 
 
 if __name__ == "__main__":
-    main()
+    test_reduce_kernel()
