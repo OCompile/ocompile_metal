@@ -1,8 +1,8 @@
 import ast
 import hashlib
-from mini_triton.signature import ArgSpec, generate_msl_signature
+from mini_triton.signature import ArgSpec
 from torch.utils.cpp_extension import load_inline
-from mini_triton.runtime_msl import MSL_HEADER
+from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 
 
 class MSLVisitor(ast.NodeVisitor):
@@ -17,6 +17,7 @@ class MSLVisitor(ast.NodeVisitor):
         self.body_lines = []
         self.mask_expr = None
         self.arg_names = {spec.name for spec in arg_specs}
+        self.uses_reduction = False
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         for stmt in node.body:
@@ -77,9 +78,9 @@ class MSLVisitor(ast.NodeVisitor):
             return f"(*( {ptr_expr} ))"
 
         if func_name in ("tl.sum", "standard.sum"):
+            self.uses_reduction = True
             arg_expr = self.eval_expr(node.args[0])
-            return f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, simd_lane, simd_group)"
-
+            return f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, simd_lane, simd_group, shared_sums)"
         raise NotImplementedError(f"Unhandled function call: {func_name}")
 
     def visit_Assign(self, node: ast.Assign):
@@ -113,38 +114,32 @@ class MSLVisitor(ast.NodeVisitor):
         return "\n    ".join(lines)
 
 
-def generate_msl(
-    tree: ast.Module,
-    arg_specs: list[ArgSpec],
-    constexpr_values: dict[str, int | str | bool],
-    kernel_name: str = "vector_add_kernel",
-) -> str:
-    fn_def = tree.body[0]
-    assert isinstance(fn_def, ast.FunctionDef), "Expected a FunctionDef node at top level"
-
+def generate_msl(fn_def, arg_specs, constexpr_values):
     visitor = MSLVisitor(arg_specs, constexpr_values)
     visitor.visit(fn_def)
-    body_lines = visitor.get_msl_body()
 
-    signature = generate_msl_signature(arg_specs)
+    # Pick the string header based on whether tl.sum was encountered
+    header = (
+        MSL_REDUCTION_HEADER if visitor.uses_reduction else MSL_BASE_HEADER
+    )
+    shared_decl = (
+        "    threadgroup float shared_sums[32];\n"
+        if visitor.uses_reduction
+        else ""
+    )
 
-    # Automatically generate #define macros for every constexpr parameter
-    defines = []
-    for k, v in constexpr_values.items():
-        val_str = "true" if v is True else "false" if v is False else str(v)
-        defines.append(f"#define {k} {val_str}")
-    defines_str = "\n".join(defines)
+    body = "\n".join(visitor.body_lines)
 
-    return f"""{MSL_HEADER}
+    # String concatenation produces the final full MSL C++ code string
+    msl_code = f"""{header}
 
-{defines_str}
-
-kernel void {kernel_name}(
-{signature}
-) {{
-    {body_lines}
-}}
-"""
+    kernel void {fn_def.name}(
+        {visitor.get_kernel_args()}
+    ) {{
+    {shared_decl}{body}
+    }}
+    """
+    return msl_code
 
 
 def generate_objc_harness(

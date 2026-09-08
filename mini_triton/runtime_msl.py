@@ -1,11 +1,20 @@
-# mini_triton/runtime_msl.py
+# runtime_msl.py
 
-MSL_HEADER = """#include <metal_stdlib>
+MSL_BASE_HEADER = """#include <metal_stdlib>
+using namespace metal;
+"""
+
+MSL_REDUCTION_HEADER = """#include <metal_stdlib>
 using namespace metal;
 
-inline float mt_block_sum(float val, uint tid, uint simd_lane, uint simd_group) {
+inline float mt_block_sum(
+    float val, 
+    uint tid, 
+    uint simd_lane, 
+    uint simd_group,
+    threadgroup float* shared_sums
+) {
     float simd_total = simd_sum(val);
-    threadgroup float shared_sums[32];
 
     if (simd_lane == 0) {
         shared_sums[simd_group] = simd_total;
@@ -17,7 +26,7 @@ inline float mt_block_sum(float val, uint tid, uint simd_lane, uint simd_group) 
         float g_val = (tid < 32) ? shared_sums[tid] : 0.0f;
         block_total = simd_sum(g_val);
     }
-    
+
     if (tid == 0) {
         shared_sums[0] = block_total;
     }
