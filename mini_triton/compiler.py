@@ -17,7 +17,8 @@ class MSLVisitor(ast.NodeVisitor):
         self.body_lines = []
         self.mask_expr = None
         self.arg_names = {spec.name for spec in arg_specs}
-        self.arg_specs = arg_specs 
+        self.arg_specs = arg_specs
+        self.constexpr_values = constexpr_values
         self.uses_reduction = False
         self.kernel_args = self.get_kernel_args()
 
@@ -91,7 +92,15 @@ class MSLVisitor(ast.NodeVisitor):
         if func_name in ("tl.sum", "standard.sum"):
             self.uses_reduction = True
             arg_expr = self.eval_expr(node.args[0])
-            return f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, simd_lane, simd_group, shared_sums)"
+            # Ceiling division: even a partial/undersized SIMD group (e.g.
+            # BLOCK_SIZE=16, fewer than 32 threads) still counts as one group
+            # -- floor division would wrongly give 0 for BLOCK_SIZE < 32.
+            block_size = self.constexpr_values.get("BLOCK_SIZE", 1024)
+            num_simd_groups = (block_size + 31) // 32
+            return (
+                f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, "
+                f"simd_lane, simd_group, shared_sums, {num_simd_groups})"
+            )
         raise NotImplementedError(f"Unhandled function call: {func_name}")
 
     def visit_Assign(self, node: ast.Assign):
