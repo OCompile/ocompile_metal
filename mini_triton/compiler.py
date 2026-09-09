@@ -106,12 +106,13 @@ class MSLVisitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign):
         target = node.targets[0].id
         val = self.eval_expr(node.value)
-        self.env[target] = target
 
         if target == "mask":
             self.mask_expr = val
+        elif target in self.constexpr_values:
+            # Store real constant values (e.g. BLOCK_SIZE = 64) for substitution
+            self.env[target] = val
         else:
-            # Let MSL infer the type dynamically (handles floats, ints, bools, etc.)
             self.pre_lines.append(f"auto {target} = {val};")
 
     def visit_Expr(self, node: ast.Expr):
