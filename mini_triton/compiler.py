@@ -42,6 +42,8 @@ class MSLVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
                 return "true" if node.value else "false"
+            elif isinstance(node.value, float):
+                return f"{node.value}f"  # Force MSL float literal
             return str(node.value)
 
         if isinstance(node, ast.BinOp):
