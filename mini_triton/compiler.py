@@ -92,17 +92,45 @@ class MSLVisitor(ast.NodeVisitor):
             return f"(*( {ptr_expr} ))"
 
         if func_name in ("tl.sum", "standard.sum"):
-            self.uses_reduction = True
-            arg_expr = self.eval_expr(node.args[0])
-            # Ceiling division: even a partial/undersized SIMD group (e.g.
-            # BLOCK_SIZE=16, fewer than 32 threads) still counts as one group
-            # -- floor division would wrongly give 0 for BLOCK_SIZE < 32.
-            block_size = self.constexpr_values.get("BLOCK_SIZE", 1024)
-            num_simd_groups = (block_size + 31) // 32
-            return (
-                f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, "
-                f"simd_lane, simd_group, shared_sums, {num_simd_groups})"
-            )
+            # axis can arrive positionally (tl.sum(x, 1)) or as a keyword
+            # (tl.sum(x, axis=1)) -- node.args[1:] only covers the first case,
+            # so fall back to node.keywords for the second, same pattern as
+            # tl.program_id's axis handling above.
+            if len(node.args) > 1:
+                axis_node = node.args[1]
+            else:
+                axis_node = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+
+            if axis_node is None:
+                # No axis -- reduce across every thread in the threadgroup.
+                # This is the cross-thread case: values live in *different
+                # threads*, so combining them needs simd_sum + threadgroup
+                # memory + barriers (mt_block_sum).
+                self.uses_reduction = True
+                arg_expr = self.eval_expr(node.args[0])
+                # Ceiling division: even a partial/undersized SIMD group (e.g.
+                # BLOCK_SIZE=16, fewer than 32 threads) still counts as one
+                # group -- floor division would wrongly give 0 for BLOCK_SIZE < 32.
+                block_size = self.constexpr_values.get("BLOCK_SIZE", 1024)
+                num_simd_groups = (block_size + 31) // 32
+                return (
+                    f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, "
+                    f"simd_lane, simd_group, shared_sums, {num_simd_groups})"
+                )
+            else:
+                # axis given -- reducing along one axis of a per-thread
+                # tile-shaped local value (e.g. matvec's tl.sum(acc, axis=1)).
+                # This is a *local*, single-thread reduction (no simd_sum, no
+                # barriers -- the whole tile already lives in this thread's
+                # own registers), but it needs array-valued locals to exist
+                # first, which mini_triton doesn't have yet. Raise loudly
+                # rather than silently emitting wrong code by routing this
+                # into mt_block_sum, which expects a single scalar, not a tile.
+                raise NotImplementedError(
+                    "tl.sum(x, axis=...) needs array/tile-valued locals, which "
+                    "MSLVisitor doesn't support yet -- only tl.sum(x) (reduce "
+                    "across the whole threadgroup) is implemented so far."
+                )
         raise NotImplementedError(f"Unhandled function call: {func_name}")
 
     def visit_Assign(self, node: ast.Assign):

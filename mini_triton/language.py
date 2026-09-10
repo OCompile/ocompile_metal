@@ -29,3 +29,7 @@ def store(ptr, value, mask=None):
 
 def sum(x, axis=None):
     raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
+
+
+def zeros(shape, dtype):
+    raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
