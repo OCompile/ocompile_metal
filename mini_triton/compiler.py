@@ -6,6 +6,28 @@ from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 
 
 class MSLVisitor(ast.NodeVisitor):
+    TRITON_DTYPE_MAP = {
+        "float32": "float",
+        "float16": "half",
+        "int32": "int",
+        "int64": "long",
+        "int8": "char",
+        "bool": "bool",
+    }
+
+    BINOP_MAP = {
+        ast.Add: "+",
+        ast.Sub: "-",
+        ast.Mult: "*",
+        ast.Div: "/",
+        ast.Mod: "%",
+        ast.BitAnd: "&",
+        ast.BitOr: "|",
+        ast.BitXor: "^",
+        ast.LShift: "<<",
+        ast.RShift: ">>",
+    }
+
     def __init__(self, arg_specs: list[ArgSpec], constexpr_values: dict):
         self.env = {}
         for k, v in constexpr_values.items():
@@ -20,6 +42,7 @@ class MSLVisitor(ast.NodeVisitor):
         self.arg_specs = arg_specs
         self.constexpr_values = constexpr_values
         self.uses_reduction = False
+        self.symbol_table = {} #track variable metadeta (i.e. array v.s. scalar )
         self.kernel_args = self.get_kernel_args()
 
     def get_kernel_args(self):
@@ -49,7 +72,7 @@ class MSLVisitor(ast.NodeVisitor):
         if isinstance(node, ast.BinOp):
             lhs = self.eval_expr(node.left)
             rhs = self.eval_expr(node.right)
-            op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}[type(node.op)]
+            op = self._map_binop(node.op)
             return f"({lhs} {op} {rhs})"
 
         if isinstance(node, ast.Compare):
@@ -69,91 +92,138 @@ class MSLVisitor(ast.NodeVisitor):
             return f"{func_node.value.id}.{func_node.attr}"
         return func_node.id
 
-    def eval_call(self, node: ast.Call) -> str:
-        func_name = self._call_name(node.func)
+    def _extract_arg(self, node: ast.Call, pos: int, kw_name: str, default=None):
+        """Extracts an argument positionally or via keyword fallback."""
+        if len(node.args) > pos:
+            return node.args[pos]
+        for kw in node.keywords:
+            if kw.arg == kw_name:
+                return kw.value
+        return default
 
-        if func_name == "tl.program_id":
-            # axis can arrive positionally (tl.program_id(0)) or as a
-            # keyword (tl.program_id(axis=0)) -- node.args only covers the
-            # first case, so fall back to node.keywords for the second.
-            if node.args:
-                axis_node = node.args[0]
-            else:
-                axis_node = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
-            axis = axis_node.value if isinstance(axis_node, ast.Constant) else 0
-            axis_map = {0: "x", 1: "y", 2: "z"}
-            return f"threadgroup_position_in_grid.{axis_map[axis]}"
+    def _map_binop(self, op: ast.operator) -> str:
+        op_type = type(op)
+        if op_type in self.BINOP_MAP:
+            return self.BINOP_MAP[op_type]
+        raise NotImplementedError(f"Unsupported binary operator: {op_type.__name__}")
 
-        if func_name == "tl.arange":
-            return "thread_index_in_threadgroup"
+    def _map_dtype_to_msl(self, dtype_node: ast.AST | None) -> str:
+        if dtype_node is None:
+            return "float"
+        dtype_name = getattr(dtype_node, "attr", getattr(dtype_node, "id", "float32"))
+        return self.TRITON_DTYPE_MAP.get(dtype_name, "float")
 
-        if func_name == "tl.load":
-            ptr_expr = self.eval_expr(node.args[0])
-            return f"(*( {ptr_expr} ))"
+    def eval_call(self, node: ast.Call) -> str | dict:
+            # Extracts 'sum' from tl.sum, standard.sum, or direct sum()
+            func_name = getattr(node.func, "attr", getattr(node.func, "id", ""))
 
-        if func_name in ("tl.sum", "standard.sum"):
-            # axis can arrive positionally (tl.sum(x, 1)) or as a keyword
-            # (tl.sum(x, axis=1)) -- node.args[1:] only covers the first case,
-            # so fall back to node.keywords for the second, same pattern as
-            # tl.program_id's axis handling above.
-            if len(node.args) > 1:
-                axis_node = node.args[1]
-            else:
-                axis_node = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+            if func_name == "program_id":
+                axis_node = self._extract_arg(node, 0, "axis")
+                axis = axis_node.value if isinstance(axis_node, ast.Constant) else 0
+                axis_map = {0: "x", 1: "y", 2: "z"}
+                return f"threadgroup_position_in_grid.{axis_map[axis]}"
 
-            if axis_node is None:
-                # No axis -- reduce across every thread in the threadgroup.
-                # This is the cross-thread case: values live in *different
-                # threads*, so combining them needs simd_sum + threadgroup
-                # memory + barriers (mt_block_sum).
-                self.uses_reduction = True
-                arg_expr = self.eval_expr(node.args[0])
-                # Ceiling division: even a partial/undersized SIMD group (e.g.
-                # BLOCK_SIZE=16, fewer than 32 threads) still counts as one
-                # group -- floor division would wrongly give 0 for BLOCK_SIZE < 32.
-                block_size = self.constexpr_values.get("BLOCK_SIZE", 1024)
-                num_simd_groups = (block_size + 31) // 32
-                return (
-                    f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, "
-                    f"simd_lane, simd_group, shared_sums, {num_simd_groups})"
-                )
-            else:
-                # axis given -- reducing along one axis of a per-thread
-                # tile-shaped local value (e.g. matvec's tl.sum(acc, axis=1)).
-                # This is a *local*, single-thread reduction (no simd_sum, no
-                # barriers -- the whole tile already lives in this thread's
-                # own registers), but it needs array-valued locals to exist
-                # first, which mini_triton doesn't have yet. Raise loudly
-                # rather than silently emitting wrong code by routing this
-                # into mt_block_sum, which expects a single scalar, not a tile.
-                raise NotImplementedError(
-                    "tl.sum(x, axis=...) needs array/tile-valued locals, which "
-                    "MSLVisitor doesn't support yet -- only tl.sum(x) (reduce "
-                    "across the whole threadgroup) is implemented so far."
-                )
-        raise NotImplementedError(f"Unhandled function call: {func_name}")
+            if func_name == "arange":
+                return "thread_index_in_threadgroup"
+
+            if func_name == "load":
+                ptr_expr = self.eval_expr(node.args[0])
+                return f"(*( {ptr_expr} ))"
+
+            if func_name == "sum":
+                axis_node = self._extract_arg(node, 1, "axis")
+                # If axis is omitted OR explicitly set to 0/None for 1D threadgroup reduction
+                axis_val = None
+                if axis_node is not None and isinstance(axis_node, ast.Constant):
+                    axis_val = axis_node.value
+
+                    if axis_node is None or axis_val == 0:
+                        self.uses_reduction = True
+                        arg_expr = self.eval_expr(node.args[0])
+                        block_size = self.constexpr_values.get("BLOCK_SIZE", self.constexpr_values.get("BLOCK_N", 1024))
+                        num_simd_groups = (block_size + 31) // 32
+                        return (
+                            f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, "
+                            f"simd_lane, simd_group, shared_sums, {num_simd_groups})"
+                        )
+                    else:
+                        raise NotImplementedError(
+                            f"tl.sum(x, axis={axis_val}) for multi-dimensional tiles is not supported yet."
+                        )
+
+            if func_name == "zeros":
+                # Extract shape (arg 0) and dtype (arg 1 or kwarg)
+                shape_node = self._extract_arg(node, 0, "shape")
+                dtype_node = self._extract_arg(node, 1, "dtype")
+
+                if isinstance(shape_node, (ast.Tuple, ast.List)):
+                   shape = [self.eval_expr(elt) for elt in shape_node.elts]  
+                else:
+                    shape = [self.eval_expr(shape_node)]
+
+                msl_dtype = self._map_dtype_to_msl(dtype_node)
+                return {"kind": "alloc", "dtype": msl_dtype, "shape": shape}
+
+            raise NotImplementedError(f"Unhandled function call: {func_name}")
 
     def visit_Assign(self, node: ast.Assign):
         target = node.targets[0].id
         val = self.eval_expr(node.value)
 
+        # Handle Array Allocations (e.g., tl.zeros)
+        if isinstance(val, dict) and val.get("kind") == "alloc":
+            shape_str = "".join([f"[{dim}]" for dim in val["shape"]])
+            dtype = val["dtype"]
+            self.symbol_table[target] = {"type": "array", "shape": val["shape"], "dtype": dtype}
+            self.pre_lines.append(f"{dtype} {target}{shape_str} = {{0.0f}};")
+            return
+
         if target == "mask":
             self.mask_expr = val
         elif target in self.constexpr_values:
-            # Store real constant values (e.g. BLOCK_SIZE = 64) for substitution
             self.env[target] = val
         else:
+            self.symbol_table[target] = {"type": "scalar"}
             self.pre_lines.append(f"auto {target} = {val};")
+
+    def visit_AugAssign(self, node: ast.AugAssign):
+        if isinstance(node.target, ast.Name):
+            target_name = node.target.id
+        else:
+            target_name = self.eval_expr(node.target)
+
+        op_str = self._map_binop(node.op)
+        val_expr = self.eval_expr(node.value)
+
+        symbol_info = self.symbol_table.get(target_name, {})
+        if symbol_info.get("type") == "array":
+            self.body_lines.append(f"{target_name}[0] {op_str}= {val_expr};")
+        else:
+            self.body_lines.append(f"{target_name} {op_str}= {val_expr};")
 
     def visit_Expr(self, node: ast.Expr):
         if not isinstance(node.value, ast.Call):
             return
         call = node.value
-        func_name = self._call_name(call.func)
-        if func_name == "tl.store":
+        func_name = getattr(call.func, "attr", getattr(call.func, "id", ""))
+        if func_name in ("store", "tl.store"):
             ptr_expr = self.eval_expr(call.args[0])
             val_expr = self.eval_expr(call.args[1])
             self.body_lines.append(f"*( {ptr_expr} ) = {val_expr};")
+
+    def visit_For(self, node: ast.For):
+        # Parses range(start, stop, step) loops
+        target_name = node.target.id
+        call = node.iter
+        
+        start = self.eval_expr(call.args[0])
+        stop = self.eval_expr(call.args[1])
+        step = self.eval_expr(call.args[2])
+
+        self.body_lines.append(f"for (uint32_t {target_name} = {start}; {target_name} < {stop}; {target_name} += {step}) {{")
+        for stmt in node.body:
+            self.visit(stmt)
+        self.body_lines.append("}")
 
     def get_msl_body(self) -> str:
         lines = list(self.pre_lines)

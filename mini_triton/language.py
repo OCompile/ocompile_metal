@@ -10,14 +10,11 @@ class constexpr:
     def __init__(self, val=None):
         self.val = val
 
-
-def program_id(axis):
-    raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
-
-
 def arange(start, end):
     raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
 
+def program_id(axis):
+    raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
 
 def load(ptr, mask=None):
     raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
@@ -30,6 +27,5 @@ def store(ptr, value, mask=None):
 def sum(x, axis=None):
     raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
 
-
 def zeros(shape, dtype):
-    raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
+     raise NotImplementedError("mini_triton kernels are compiled, not executed as Python")
