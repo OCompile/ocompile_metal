@@ -37,7 +37,6 @@ class MSLVisitor(ast.NodeVisitor):
                 self.env[k] = str(v)
         self.pre_lines = []
         self.body_lines = []
-        self.mask_expr = None
         self.arg_names = {spec.name for spec in arg_specs}
         self.arg_specs = arg_specs
         self.constexpr_values = constexpr_values
@@ -128,28 +127,37 @@ class MSLVisitor(ast.NodeVisitor):
 
             if func_name == "load":
                 ptr_expr = self.eval_expr(node.args[0])
-                return f"(*( {ptr_expr} ))"
+                mask_node = self._extract_arg(node, 1, "mask")
+                if mask_node is None:
+                    return f"(*( {ptr_expr} ))"
+                # Masked load is a select, not a control-flow guard: out-of-bounds
+                # lanes need a well-defined value (other, default 0.0) to flow into
+                # whatever arithmetic consumes the load -- skipping the read entirely
+                # (an if-guard) would leave that lane's value undefined instead.
+                mask_expr = self.eval_expr(mask_node)
+                other_node = self._extract_arg(node, 2, "other")
+                other_expr = self.eval_expr(other_node) if other_node is not None else "0.0f"
+                return f"({mask_expr} ? (*( {ptr_expr} )) : {other_expr})"
 
             if func_name == "sum":
                 axis_node = self._extract_arg(node, 1, "axis")
-                # If axis is omitted OR explicitly set to 0/None for 1D threadgroup reduction
-                axis_val = None
-                if axis_node is not None and isinstance(axis_node, ast.Constant):
-                    axis_val = axis_node.value
+                # axis omitted (tl.sum(x)) or explicitly 0 both mean: reduce
+                # across the whole threadgroup via mt_block_sum.
+                axis_val = axis_node.value if isinstance(axis_node, ast.Constant) else None
 
-                    if axis_node is None or axis_val == 0:
-                        self.uses_reduction = True
-                        arg_expr = self.eval_expr(node.args[0])
-                        block_size = self.constexpr_values.get("BLOCK_SIZE", self.constexpr_values.get("BLOCK_N", 1024))
-                        num_simd_groups = (block_size + 31) // 32
-                        return (
-                            f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, "
-                            f"simd_lane, simd_group, shared_sums, {num_simd_groups})"
-                        )
-                    else:
-                        raise NotImplementedError(
-                            f"tl.sum(x, axis={axis_val}) for multi-dimensional tiles is not supported yet."
-                        )
+                if axis_node is None or axis_val == 0:
+                    self.uses_reduction = True
+                    arg_expr = self.eval_expr(node.args[0])
+                    block_size = self.constexpr_values.get("BLOCK_SIZE", self.constexpr_values.get("BLOCK_N", 1024))
+                    num_simd_groups = (block_size + 31) // 32
+                    return (
+                        f"mt_block_sum({arg_expr}, thread_index_in_threadgroup, "
+                        f"simd_lane, simd_group, shared_sums, {num_simd_groups})"
+                    )
+                else:
+                    raise NotImplementedError(
+                        f"tl.sum(x, axis={axis_val}) for multi-dimensional tiles is not supported yet."
+                    )
 
             if func_name == "zeros":
                 # Extract shape (arg 0) and dtype (arg 1 or kwarg)
@@ -167,10 +175,16 @@ class MSLVisitor(ast.NodeVisitor):
             raise NotImplementedError(f"Unhandled function call: {func_name}")
 
     def visit_Assign(self, node: ast.Assign):
-        target = node.targets[0].id
+        # Extract target variable name safely
+        target_node = node.targets[0]
+        if isinstance(target_node, ast.Name):
+            target = target_node.id
+        else:
+            target = self.eval_expr(target_node)
+
         val = self.eval_expr(node.value)
 
-        # Handle Array Allocations (e.g., tl.zeros)
+        # 1. Handle Array Allocations (e.g., tl.zeros) -> Keep in pre_lines for setup
         if isinstance(val, dict) and val.get("kind") == "alloc":
             shape_str = "".join([f"[{dim}]" for dim in val["shape"]])
             dtype = val["dtype"]
@@ -178,13 +192,20 @@ class MSLVisitor(ast.NodeVisitor):
             self.pre_lines.append(f"{dtype} {target}{shape_str} = {{0.0f}};")
             return
 
-        if target == "mask":
-            self.mask_expr = val
-        elif target in self.constexpr_values:
+        # 2. Constexpr Substitutions -- "mask" is no longer special-cased here;
+        # it's just a regular bool-valued local now, declared like any other
+        # variable. Actual masking happens where tl.load/tl.store consume it.
+        if target in self.constexpr_values:
             self.env[target] = val
         else:
-            self.symbol_table[target] = {"type": "scalar"}
-            self.pre_lines.append(f"auto {target} = {val};")
+            # 3. Scalar Assignment -> Append to body_lines to respect loops and if-blocks
+            if target in self.symbol_table:
+                # Variable already declared in scope; re-assign without 'auto'
+                self.body_lines.append(f"{target} = {val};")
+            else:
+                # First declaration
+                self.symbol_table[target] = {"type": "scalar"}
+                self.body_lines.append(f"auto {target} = {val};")
 
     def visit_AugAssign(self, node: ast.AugAssign):
         if isinstance(node.target, ast.Name):
@@ -209,10 +230,40 @@ class MSLVisitor(ast.NodeVisitor):
         if func_name in ("store", "tl.store"):
             ptr_expr = self.eval_expr(call.args[0])
             val_expr = self.eval_expr(call.args[1])
-            self.body_lines.append(f"*( {ptr_expr} ) = {val_expr};")
+
+            # Dereference index 0 if val_expr is tracked as an array in symbol_table
+            symbol_info = self.symbol_table.get(val_expr, {})
+            if symbol_info.get("type") == "array":
+                val_expr = f"{val_expr}[0]"
+
+            mask_node = self._extract_arg(call, 2, "mask")
+            if mask_node is None:
+                self.body_lines.append(f"*( {ptr_expr} ) = {val_expr};")
+            else:
+                # A store is a side effect that can be skipped outright -- unlike
+                # a masked load, there's no value that needs to flow onward, so a
+                # plain if-guard (scoped to just this statement) is correct here.
+                mask_expr = self.eval_expr(mask_node)
+                self.body_lines.append(f"if ({mask_expr}) {{ *( {ptr_expr} ) = {val_expr}; }}")
+
+    def visit_If(self, node: ast.If):
+        test_expr = self.eval_expr(node.test)
+        self.body_lines.append(f"if ({test_expr}) {{")
+        
+        # Save current body lines reference and isolate inner block
+        outer_body = self.body_lines
+        self.body_lines = []
+        
+        for stmt in node.body:
+            self.visit(stmt)
+            
+        for line in self.body_lines:
+            outer_body.append(f"    {line}")
+            
+        self.body_lines = outer_body
+        self.body_lines.append("}")
 
     def visit_For(self, node: ast.For):
-        # Parses range(start, stop, step) loops
         target_name = node.target.id
         call = node.iter
         
@@ -221,18 +272,27 @@ class MSLVisitor(ast.NodeVisitor):
         step = self.eval_expr(call.args[2])
 
         self.body_lines.append(f"for (uint32_t {target_name} = {start}; {target_name} < {stop}; {target_name} += {step}) {{")
+        
+        # 1. Save main body buffer & create a clean buffer for loop body
+        outer_body = self.body_lines
+        self.body_lines = []
+
+        # 2. Visit statements inside the loop
         for stmt in node.body:
             self.visit(stmt)
+
+        # 3. Indent inner loop lines and restore to outer buffer
+        for line in self.body_lines:
+            outer_body.append(f"    {line}")
+
+        self.body_lines = outer_body
         self.body_lines.append("}")
 
     def get_msl_body(self) -> str:
-        lines = list(self.pre_lines)
-        if self.mask_expr:
-            guarded = "\n        ".join(self.body_lines)
-            lines.append(f"if ({self.mask_expr}) {{\n        {guarded}\n    }}")
-        else:
-            lines.extend(self.body_lines)
-        return "\n    ".join(lines)
+        # No global mask-wrap anymore: tl.load/tl.store each handle their own
+        # mask= locally (see eval_call and visit_Expr), and visit_For/visit_If
+        # already scope their own body_lines correctly. This just concatenates.
+        return "\n    ".join(list(self.pre_lines) + self.body_lines)
 
 
 def generate_msl(
