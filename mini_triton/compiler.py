@@ -238,30 +238,21 @@ class MSLVisitor(ast.NodeVisitor):
 
             mask_node = self._extract_arg(call, 2, "mask")
             if mask_node is None:
-                self.body_lines.append(f"*( {ptr_expr} ) = {val_expr};")
+                store_stmt = f"*( {ptr_expr} ) = {val_expr};"
             else:
                 # A store is a side effect that can be skipped outright -- unlike
                 # a masked load, there's no value that needs to flow onward, so a
                 # plain if-guard (scoped to just this statement) is correct here.
                 mask_expr = self.eval_expr(mask_node)
-                self.body_lines.append(f"if ({mask_expr}) {{ *( {ptr_expr} ) = {val_expr}; }}")
+                store_stmt = f"if ({mask_expr}) {{ *( {ptr_expr} ) = {val_expr}; }}"
 
-    def visit_If(self, node: ast.If):
-        test_expr = self.eval_expr(node.test)
-        self.body_lines.append(f"if ({test_expr}) {{")
-        
-        # Save current body lines reference and isolate inner block
-        outer_body = self.body_lines
-        self.body_lines = []
-        
-        for stmt in node.body:
-            self.visit(stmt)
-            
-        for line in self.body_lines:
-            outer_body.append(f"    {line}")
-            
-        self.body_lines = outer_body
-        self.body_lines.append("}")
+            # For block reductions, guard the final store so only thread 0 writes
+            if self.uses_reduction:
+                self.body_lines.append("if (thread_index_in_threadgroup == 0) {")
+                self.body_lines.append(f"    {store_stmt}")
+                self.body_lines.append("}")
+            else:
+                self.body_lines.append(store_stmt)
 
     def visit_For(self, node: ast.For):
         target_name = node.target.id
