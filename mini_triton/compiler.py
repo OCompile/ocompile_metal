@@ -148,6 +148,11 @@ class MSLVisitor(ast.NodeVisitor):
                 if axis_node is None or axis_val == 0:
                     self.uses_reduction = True
                     arg_expr = self.eval_expr(node.args[0])
+
+                    # Unwrap array/tile variable to its scalar element if needed
+                    symbol_info = self.symbol_table.get(arg_expr, {})
+                    if symbol_info.get("type") == "array":
+                        arg_expr = f"{arg_expr}[0]"
                     block_size = self.constexpr_values.get("BLOCK_SIZE", self.constexpr_values.get("BLOCK_N", 1024))
                     num_simd_groups = (block_size + 31) // 32
                     return (

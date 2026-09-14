@@ -16,7 +16,9 @@ def vector_sum_kernel(
     # Range of offsets for the loop tile
     offs_n = tl.arange(0, BLOCK_N)
 
-    # Accumulate across loop iterations over time
+    # Accumulate across loop iterations over time -- plain per-thread scalar
+    # add here, no cross-thread reduction yet. Each thread privately sums its
+    # own grid-stride slice of X (offs_n, offs_n + BLOCK_N, offs_n + 2*BLOCK_N, ...).
     for n_start in range(0, N, BLOCK_N):
         cols = n_start + offs_n
         mask = cols < N
@@ -24,15 +26,34 @@ def vector_sum_kernel(
         # Load slice of X into short-lived registers
         x_vals = tl.load(x_ptr + cols, mask=mask, other=0.0)
 
-        # Add the sum of this tile block into the persistent accumulator register
-        acc += tl.sum(x_vals, axis=0)
+        acc += x_vals
+
+    # Reduce ONCE across the whole threadgroup after the loop, combining every
+    # thread's private partial sum into the final total.
+    total = tl.sum(acc, axis=0)
 
     # Store the single aggregated result back to memory
-    tl.store(out_ptr, acc)
+    tl.store(out_ptr, total)
 
 
-def main():
-    pass
+def test_vector_sum():
+    print("test starting")
+    N = 300  # not divisible by BLOCK_N -- exercises the masked/other=0.0 path
+    BLOCK_N = 64
+
+    cpu_x = torch.randn(N, dtype=torch.float32)
+    cpu_out = torch.zeros(1, dtype=torch.float32)
+
+    vector_sum_kernel[(1,)](cpu_x, cpu_out, N, BLOCK_N=BLOCK_N)
+
+    expected = cpu_x.sum()
+
+    print("Verifying GPU mathematical accuracy against PyTorch...")
+    print(f"   GPU Result: {cpu_out[0].item():.4f} | PyTorch Expected: {expected.item():.4f}")
+    assert torch.allclose(cpu_out[0], expected, atol=1e-3), (
+        f"Numerical mismatch encountered between GPU and PyTorch.\nGPU: {cpu_out[0].item()} Expected: {expected.item()}"
+    )
+
 
 if __name__ == "__main__":
-    main()
+    test_vector_sum()
