@@ -232,7 +232,7 @@ class MSLVisitor(ast.NodeVisitor):
             return
         call = node.value
         func_name = getattr(call.func, "attr", getattr(call.func, "id", ""))
-        if func_name in ("store", "tl.store"):
+        if func_name == "store":
             ptr_expr = self.eval_expr(call.args[0])
             val_expr = self.eval_expr(call.args[1])
 
