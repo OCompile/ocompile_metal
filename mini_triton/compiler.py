@@ -154,7 +154,7 @@ class IRBuilder(ast.NodeVisitor):
         # Parse slice dimensions [:16, :16]
         slice_shape = []
         for dim in node.slice.elts:
-            slice_shape.append(dim.upper.value)  # extracts 16
+            slice_shape.append(dim.upper.value) 
 
         # Construct new Value type metadata
         result_val = Value(

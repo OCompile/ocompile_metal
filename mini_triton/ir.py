@@ -6,7 +6,7 @@ Inspired by MLIR concepts (Values, Types, Operations).
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple, Any
+from typing import List, Optional, Tuple, Any, Union
 
 # -----------------------------------------------------------------------------
 # 1. Types & Metadata
@@ -53,11 +53,6 @@ class TileType:
             "bool": "bool",
         }
         return type_map.get(self.dtype, self.dtype)
-    
-    @property
-    def stride(self) -> int:
-        """Returns leading dimension stride for 2D tensors (row-major default)."""
-        return self.shape[1] if len(self.shape) > 1 else 1
 
     def __repr__(self) -> str:
         ptr_str = "ptr<" if self.is_ptr else ""
@@ -90,11 +85,24 @@ class Value:
 # -----------------------------------------------------------------------------
 
 @dataclass
-class TileSliceViewOp(IRNode):
-    result: Value
-    source: Value
-    offsets: List[Union[int, Value]]   # per-dimension start, may be dynamic
-
+class IRNode:
+    @property
+    def operands(self) -> List[Value]:
+        found = []
+        for f in dataclasses.fields(self):
+            if f.name == "result":
+                continue
+            val = getattr(self, f.name)
+            if isinstance(val, Value):
+                found.append(val)
+            elif isinstance(val, list):
+                found.extend(v for v in val if isinstance(v, Value))
+        return found
+    
+    @property
+    def results(self) -> List[Value]:
+        r = getattr(self, "result", None)
+        return [r] if r is not None else []
 
 # -----------------------------------------------------------------------------
 # 4. Concrete IR Operations
@@ -131,10 +139,11 @@ class TileLoadOp(IRNode):
     mask: Optional[Value] = None
 
 @dataclass
-class TileAddOp(IRNode):
-    result: Value         # Result tensor SSA value
-    lhs: Value            # Left-hand SSA operand
-    rhs: Value            # Right-hand SSA operand
+class TileBinOp(IRNode):
+    result: Value
+    lhs: Value
+    rhs: Value
+    op: str   # "+", "-", "*", ...
 
 @dataclass
 class TileStoreOp(IRNode):
