@@ -64,6 +64,22 @@ class IRBuilder(ast.NodeVisitor):
         self.visit(tree)
         return self.ir_nodes
     
+    def make_binop(self, op_symbol: str, lhs: Value, rhs: Value,
+                name_hint: str = "binop") -> Value:
+        """Build (and record) a TileBinOp. The one place that knows
+        what a valid binary op looks like."""
+        # TODO: real broadcast-shape unification goes here once
+        # make_broadcast exists — for now, mirrors LHS type.
+        if lhs.type.shape != rhs.type.shape:
+            raise NotImplementedError(
+                f"shape mismatch {lhs.type.shape} vs {rhs.type.shape} "
+                f"— broadcasting not yet implemented"
+            )
+        result_type = lhs.type
+        res_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
+        self.ir_nodes.append(TileBinOp(result=res_val, lhs=lhs, rhs=rhs, op=op_symbol))
+        return res_val
+    
     def make_tile_load(self, ptr_val: Value) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
         what a valid tile_load looks like."""
@@ -73,6 +89,7 @@ class IRBuilder(ast.NodeVisitor):
                 dtype=ptr_val.type.dtype,
                 shape=ptr_val.type.shape,
                 memory_space="register",
+                layout=ptr_val.type.layout,
             )
         )
         op = TileLoadOp(result=result_val, ptr=ptr_val)
@@ -114,32 +131,10 @@ class IRBuilder(ast.NodeVisitor):
             self.symbol_table[target_name] = res_val
 
     def visit_BinOp(self, node: ast.BinOp) -> Value:
-        # 1. Recursively evaluate LHS and RHS -> yields SSA Values
         lhs_val: Value = self.visit(node.left)
         rhs_val: Value = self.visit(node.right)
-        
-        # 2. Get the operator symbol
         op_symbol = self.BINOP_MAP[type(node.op)]
-
-        # 3. Type & Shape inference (for now, mirror LHS type)
-        result_type = lhs_val.type
-
-        # 4. Create new SSA Result Value
-        res_val = Value(
-            name=self.new_ssa_name("%binop"),
-            type=result_type
-        )
-
-        # 5. Emit IR Node
-        bin_op = TileBinOp(
-            result=res_val,
-            lhs=lhs_val,
-            rhs=rhs_val,
-            op=op_symbol
-        )
-        self.ir_nodes.append(bin_op)
-
-        return res_val
+        return self.make_binop(op_symbol, lhs_val, rhs_val)
     
     def visit_Call(self, node: ast.Call):
         # Handles: tl.load(A_slice)
