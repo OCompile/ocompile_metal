@@ -63,6 +63,22 @@ class IRBuilder(ast.NodeVisitor):
         tree = ast.parse(inspect.getsource(self.func))
         self.visit(tree)
         return self.ir_nodes
+    
+    def make_tile_load(self, ptr_val: Value) -> Value:
+        """Build (and record) a TileLoadOp. The one place that knows
+        what a valid tile_load looks like."""
+        result_val = Value(
+            name=self.new_ssa_name("%tile"),
+            type=TileType(
+                dtype=ptr_val.type.dtype,
+                shape=ptr_val.type.shape,
+                memory_space="register",
+            )
+        )
+        op = TileLoadOp(result=result_val, ptr=ptr_val)
+        self.ir_nodes.append(op)
+        return result_val
+    
 
     def visit_Assign(self, node: ast.Assign):
         # Handles: target = expr (e.g. A_slice = A_ptr[:16, :16])
@@ -130,22 +146,8 @@ class IRBuilder(ast.NodeVisitor):
         func_name = f"{node.func.value.id}.{node.func.attr}"
         if func_name == "tl.load":
             arg_val = self.symbol_table[node.args[0].id]
-            
-            # Construct Register Tile Value
-            result_val = Value(
-                name=self.new_ssa_name("%tile"),
-                type=TileType(
-                    dtype=arg_val.type.dtype,
-                    shape=arg_val.type.shape,
-                    memory_space="register_tile",
-                    is_ptr=False
-                )
-            )
+            return self.make_tile_load(arg_val)
 
-            # Record IR Op
-            op = TileLoadOp(result=result_val, ptr=arg_val)
-            self.ir_nodes.append(op)
-            return result_val
 
     def visit_Subscript(self, node: ast.Subscript):
         # Handles: A_ptr[:16, :16]
