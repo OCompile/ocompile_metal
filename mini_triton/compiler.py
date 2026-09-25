@@ -6,7 +6,7 @@ from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
     TileType, Value, IRNode, 
-    MakeRangeOp, AddPtrOp, TileSliceViewOp, TileLoadOp, TileAddOp, TileStoreOp
+    MakeRangeOp, AddPtrOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp
 )
 
 class IRBuilder(ast.NodeVisitor):
