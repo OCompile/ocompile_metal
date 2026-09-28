@@ -116,28 +116,12 @@ class IRBuilder(ast.NodeVisitor):
         self.symbol_table[target_name] = value_ir
     
     def visit_AugAssign(self, node: ast.AugAssign):
-            # e.g., tile += increment
-            target_name = node.target.id
-            lhs_val = self.symbol_table[target_name]
-            rhs_val = self.visit(node.value)  # Replaces eval_expr in previous 
-
-            op_symbol = self._map_binop(node.op)
-
-            res_val = Value(
-                name=self.new_ssa_name(f"%{target_name}_aug"),
-                type=lhs_val.type
-            )
-
-            # Emit IR Node
-            bin_op = TileBinOp(
-                result=res_val,
-                lhs=lhs_val,
-                rhs=rhs_val,
-                op=op_symbol
-            )
-            self.ir_nodes.append(bin_op)
-
-            self.symbol_table[target_name] = res_val
+        target_name = node.target.id
+        lhs_val = self.symbol_table[target_name]
+        rhs_val = self.visit(node.value)
+        op_symbol = self._map_binop(node.op)
+        res_val = self.make_binop(op_symbol, lhs_val, rhs_val, name_hint=f"{target_name}_aug")
+        self.symbol_table[target_name] = res_val
 
     def visit_Name(self, node: ast.Name) -> Value:
         return self.symbol_table[node.id]
