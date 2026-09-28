@@ -5,6 +5,7 @@ Defines the core typed SSA IR dataclasses for mini_triton.
 Inspired by MLIR concepts (Values, Types, Operations).
 """
 
+import dataclasses
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Any, Union
 

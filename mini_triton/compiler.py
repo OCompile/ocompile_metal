@@ -30,10 +30,20 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes = []
         self._ssa_counter = 0
 
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        for stmt in node.body:
+            self.visit(stmt)
+
     def new_ssa_name(self, prefix: str = "%") -> str:
         name = f"{prefix}{self._ssa_counter}"
         self._ssa_counter += 1
         return name
+
+    def _map_binop(self, op: ast.operator) -> str:
+        op_type = type(op)
+        if op_type in self.BINOP_MAP:
+            return self.BINOP_MAP[op_type]
+        raise NotImplementedError(f"Unsupported binary operator: {op_type.__name__}")
 
     def build(self):
         # 1. Inspect signature and initialize Symbol Table arguments
@@ -55,7 +65,6 @@ class IRBuilder(ast.NodeVisitor):
                         dtype="float32",
                         shape=(128, 128),
                         memory_space="device",
-                        is_ptr=True
                     )
                 )
 
@@ -130,6 +139,9 @@ class IRBuilder(ast.NodeVisitor):
 
             self.symbol_table[target_name] = res_val
 
+    def visit_Name(self, node: ast.Name) -> Value:
+        return self.symbol_table[node.id]
+
     def visit_BinOp(self, node: ast.BinOp) -> Value:
         lhs_val: Value = self.visit(node.left)
         rhs_val: Value = self.visit(node.right)
@@ -160,7 +172,6 @@ class IRBuilder(ast.NodeVisitor):
                 dtype=base_val.type.dtype,
                 shape=tuple(slice_shape),
                 memory_space="device",
-                is_ptr=True
             )
         )
 
