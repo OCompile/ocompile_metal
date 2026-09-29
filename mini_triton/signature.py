@@ -13,6 +13,15 @@ DTYPE_MAP = {
     torch.bool: "bool",
 }
 
+TORCH_DTYPE_TO_TILE_DTYPE = {
+    torch.float32: "float32",
+    torch.float16: "float16",
+    torch.int32: "int32",
+    torch.int64: "int64",
+    torch.int8: "int8",
+    torch.bool: "bool",
+}
+
 @dataclass
 class ArgSpec:
     name: str
