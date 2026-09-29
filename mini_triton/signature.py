@@ -131,7 +131,12 @@ def generate_msl_signature(specs: list[ArgSpec]) -> str:
     return "\n".join(lines)
 
 
-def build_tile_signature(runtime_arg_names: list[str], runtime_values: tuple) -> dict[str, Value]:
+def build_tile_signature(
+    runtime_arg_names: list[str],
+    runtime_values: tuple,
+    constexpr_arg_names: list[str],
+    constexpr_values: dict,
+) -> dict[str, Value]:
     """
     TileType-native replacement for signature.build_signature(). Same
     call-time classification (isinstance checks on the actual argument
@@ -139,6 +144,9 @@ def build_tile_signature(runtime_arg_names: list[str], runtime_values: tuple) ->
     MSL-ABI-flavored ArgSpec -- no buffer index, no msl_decl string here.
     Those are lowering concerns, derived later from argument position when
     something actually emits MSL from the IR.
+
+    Returns the full initial symbol table for IRBuilder: both runtime
+    (pointer/scalar) and constexpr entries.
     """
     if len(runtime_arg_names) != len(runtime_values):
         raise ValueError(
@@ -146,7 +154,7 @@ def build_tile_signature(runtime_arg_names: list[str], runtime_values: tuple) ->
             f"got {len(runtime_values)}"
         )
 
-    values = {}
+    values: dict[str, Value] = {}
     for name, val in zip(runtime_arg_names, runtime_values, strict=True):
         if isinstance(val, torch.Tensor) and val.ndim == 0:
             val = val.item()
@@ -166,5 +174,25 @@ def build_tile_signature(runtime_arg_names: list[str], runtime_values: tuple) ->
             raise NotImplementedError(f"Unsupported runtime argument type for '{name}': {type(val)}")
 
         values[name] = Value(name=f"%{name}", type=tile_type)
+
+    for name in constexpr_arg_names:
+        if name not in constexpr_values:
+            raise ValueError(f"Missing value for constexpr argument '{name}'")
+        val = constexpr_values[name]
+        if isinstance(val, bool):
+            dtype = "bool"
+        elif isinstance(val, int):
+            dtype = "int32"
+        elif isinstance(val, float):
+            dtype = "float32"
+        else:
+            raise NotImplementedError(f"Unsupported constexpr type for '{name}': {type(val)}")
+
+        values[name] = Value(
+            name=str(val),
+            type=TileType(dtype=dtype),
+            is_constexpr=True,
+            constant_val=val,
+        )
 
     return values
