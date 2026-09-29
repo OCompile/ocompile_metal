@@ -2,6 +2,7 @@
 import ast
 from dataclasses import dataclass
 import torch
+from mini_triton.ir import TileType, Value 
 
 DTYPE_MAP = {
     torch.float32: "float",
