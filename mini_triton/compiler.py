@@ -1,8 +1,173 @@
 import ast
 import hashlib
+import inspect
 from mini_triton.signature import ArgSpec
 from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
+from mini_triton.ir import (
+    TileType, Value, IRNode, 
+    MakeRangeOp, AddPtrOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp
+)
+
+class IRBuilder(ast.NodeVisitor):
+    BINOP_MAP = {
+        ast.Add: "+",
+        ast.Sub: "-",
+        ast.Mult: "*",
+        ast.Div: "/",
+        ast.Mod: "%",
+        ast.BitAnd: "&",
+        ast.BitOr: "|",
+        ast.BitXor: "^",
+        ast.LShift: "<<",
+        ast.RShift: ">>",
+    }
+
+    def __init__(self, func, constexpr_args: dict):
+        self.func = func
+        self.constexpr_args = constexpr_args
+        self.symbol_table = {}
+        self.ir_nodes = []
+        self._ssa_counter = 0
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def new_ssa_name(self, prefix: str = "%") -> str:
+        name = f"{prefix}{self._ssa_counter}"
+        self._ssa_counter += 1
+        return name
+
+    def _map_binop(self, op: ast.operator) -> str:
+        op_type = type(op)
+        if op_type in self.BINOP_MAP:
+            return self.BINOP_MAP[op_type]
+        raise NotImplementedError(f"Unsupported binary operator: {op_type.__name__}")
+
+    def build(self):
+        # 1. Inspect signature and initialize Symbol Table arguments
+        sig = inspect.signature(self.func)
+        for param_name in sig.parameters:
+            if param_name in self.constexpr_args:
+                val = self.constexpr_args[param_name]
+                self.symbol_table[param_name] = Value(
+                    name=str(val),
+                    type=TileType(dtype="int32"),
+                    is_constexpr=True,
+                    constant_val=val
+                )
+            else:
+                # Default assume matrix pointer for illustration
+                self.symbol_table[param_name] = Value(
+                    name=f"%{param_name}",
+                    type=TileType(
+                        dtype="float32",
+                        shape=(128, 128),
+                        memory_space="device",
+                    )
+                )
+
+        # 2. Parse AST body
+        tree = ast.parse(inspect.getsource(self.func))
+        self.visit(tree)
+        return self.ir_nodes
+    
+    def make_binop(self, op_symbol: str, lhs: Value, rhs: Value,
+                name_hint: str = "binop") -> Value:
+        """Build (and record) a TileBinOp. The one place that knows
+        what a valid binary op looks like."""
+        # TODO: real broadcast-shape unification goes here once
+        # make_broadcast exists — for now, mirrors LHS type.
+        if lhs.type.shape != rhs.type.shape:
+            raise NotImplementedError(
+                f"shape mismatch {lhs.type.shape} vs {rhs.type.shape} "
+                f"— broadcasting not yet implemented"
+            )
+        result_type = lhs.type
+        res_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
+        self.ir_nodes.append(TileBinOp(result=res_val, lhs=lhs, rhs=rhs, op=op_symbol))
+        return res_val
+    
+    def make_tile_load(self, ptr_val: Value) -> Value:
+        """Build (and record) a TileLoadOp. The one place that knows
+        what a valid tile_load looks like."""
+        result_val = Value(
+            name=self.new_ssa_name("%tile"),
+            type=TileType(
+                dtype=ptr_val.type.dtype,
+                shape=ptr_val.type.shape,
+                memory_space="register",
+                layout=ptr_val.type.layout,
+            )
+        )
+        op = TileLoadOp(result=result_val, ptr=ptr_val)
+        self.ir_nodes.append(op)
+        return result_val
+    
+
+    def visit_Assign(self, node: ast.Assign):
+        # Handles: target = expr (e.g. A_slice = A_ptr[:16, :16])
+        target_name = node.targets[0].id
+        value_ir = self.visit(node.value)
+        
+        # Give the SSA result a human-friendly name matching Python target
+        value_ir.name = f"%{target_name}"
+        self.symbol_table[target_name] = value_ir
+    
+    def visit_AugAssign(self, node: ast.AugAssign):
+        target_name = node.target.id
+        lhs_val = self.symbol_table[target_name]
+        rhs_val = self.visit(node.value)
+        op_symbol = self._map_binop(node.op)
+        res_val = self.make_binop(op_symbol, lhs_val, rhs_val, name_hint=f"{target_name}_aug")
+        self.symbol_table[target_name] = res_val
+
+    def visit_Name(self, node: ast.Name) -> Value:
+        return self.symbol_table[node.id]
+
+    def visit_BinOp(self, node: ast.BinOp) -> Value:
+        lhs_val: Value = self.visit(node.left)
+        rhs_val: Value = self.visit(node.right)
+        op_symbol = self.BINOP_MAP[type(node.op)]
+        return self.make_binop(op_symbol, lhs_val, rhs_val)
+    
+    def visit_Call(self, node: ast.Call):
+        # Handles: tl.load(A_slice)
+        func_name = f"{node.func.value.id}.{node.func.attr}"
+        if func_name == "tl.load":
+            arg_val = self.symbol_table[node.args[0].id]
+            return self.make_tile_load(arg_val)
+
+
+    def visit_Subscript(self, node: ast.Subscript):
+        # Handles: A_ptr[:16, :16]
+        base_val = self.symbol_table[node.value.id]
+        
+        # Parse slice dimensions [:16, :16]
+        slice_shape = []
+        for dim in node.slice.elts:
+            slice_shape.append(dim.upper.value) 
+
+        # Construct new Value type metadata
+        result_val = Value(
+            name=self.new_ssa_name("%slice"),
+            type=TileType(
+                dtype=base_val.type.dtype,
+                shape=tuple(slice_shape),
+                memory_space="device",
+            )
+        )
+
+        # Record IR Op
+        op = TileSliceViewOp(
+            result=result_val,
+            source=base_val,
+            offsets=[0, 0],
+            slice_shape=slice_shape
+        )
+        self.ir_nodes.append(op)
+        return result_val
 
 
 class MSLVisitor(ast.NodeVisitor):
