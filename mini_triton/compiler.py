@@ -38,14 +38,6 @@ class IRBuilder(ast.NodeVisitor):
         self._ssa_counter += 1
         return name
     
-    def _eval_const_int(self, node: ast.expr) -> int:
-        if isinstance(node, ast.Constant):
-            return node.value
-        val = self.visit(node)
-        if not val.is_constexpr:
-            raise NotImplementedError(f"Expected a constant, got {node}")
-        return val.constant_val
-
     def _map_binop(self, op: ast.operator) -> str:
         op_type = type(op)
         if op_type in self.BINOP_MAP:
