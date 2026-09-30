@@ -69,9 +69,9 @@ class IRBuilder(ast.NodeVisitor):
                 f"— broadcasting not yet implemented"
             )
         result_type = lhs.type
-        res_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
-        self.ir_nodes.append(TileBinOp(result=res_val, lhs=lhs, rhs=rhs, op=op_symbol))
-        return res_val
+        result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
+        self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
+        return result_val
     
     def make_program_id(self, axis: int) -> Value:
         """Build (and record) a ProgramIdOp."""
@@ -81,12 +81,28 @@ class IRBuilder(ast.NodeVisitor):
 
     def make_range(self, start: int, end: int) -> Value:
         """Build (and record) a MakeRangeOp."""
-        result = Value(
+        result_val = Value(
             name=self.new_ssa_name("%range"),
             type=TileType(dtype="int32", shape=(end - start,)),
         )
         self.ir_nodes.append(MakeRangeOp(result=result, start=start, end=end))
-        return result
+        return result_val
+    
+    def make_slice(self, base_val: Value, offsets: list[int], extents: list[int]) -> Value:
+        """Build (and record) a TileSliceViewOp. The one place that knows
+        what a valid slice view looks like."""
+        result_val = Value(
+            name=self.new_ssa_name("%slice"),
+            type=TileType(
+                dtype=base_val.type.dtype,
+                shape=tuple(extents),
+                strides=base_val.type.strides,
+                memory_space=base_val.type.memory_space,
+            ),
+        )
+        op = TileSliceViewOp(result=result_val, source=base_val, offsets=offsets, slice_shape=list(extents))
+        self.ir_nodes.append(op)
+        return result_val
 
     def make_tile_load(self, ptr_val: Value) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
@@ -151,34 +167,32 @@ class IRBuilder(ast.NodeVisitor):
         raise NotImplementedError(f"Unhandled call: {func_name}")
 
 
-    def visit_Subscript(self, node: ast.Subscript):
-        # Handles: A_ptr[:16, :16]
-        base_val = self.symbol_table[node.value.id]
-        
-        # Parse slice dimensions [:16, :16]
-        slice_shape = []
-        for dim in node.slice.elts:
-            slice_shape.append(dim.upper.value) 
+    def visit_Subscript(self, node: ast.Subscript) -> Value:
+        base_val = self.visit(node.value)
+        dims = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
 
-        # Construct new Value type metadata
-        result_val = Value(
-            name=self.new_ssa_name("%slice"),
-            type=TileType(
-                dtype=base_val.type.dtype,
-                shape=tuple(slice_shape),
-                memory_space="device",
-            )
-        )
+        offsets: list[int] = []
+        extents: list[int] = []
+        for dim in dims:
+            if not isinstance(dim, ast.Slice):
+                raise NotImplementedError(
+                    f"Only full slice indexing is supported per dimension "
+                    f"(got {ast.dump(dim)}) -- integer indexing, Ellipsis, and "
+                    f"newaxis are not yet implemented."
+                )
+            if dim.step is not None:
+                raise NotImplementedError("Stepped slicing is not yet implemented.")
+            if dim.lower is None or dim.upper is None:
+                raise NotImplementedError(
+                    "Both slice bounds are required for now (e.g. `A_ptr[:16]`, "
+                    "not `A_ptr[:]` or `A_ptr[10:]`)."
+                )
+            start = self._eval_const_int(dim.lower)
+            stop = self._eval_const_int(dim.upper)
+            offsets.append(start)
+            extents.append(stop - start)
 
-        # Record IR Op
-        op = TileSliceViewOp(
-            result=result_val,
-            source=base_val,
-            offsets=[0, 0],
-            slice_shape=slice_shape
-        )
-        self.ir_nodes.append(op)
-        return result_val
+        return self.make_slice(base_val, offsets, extents)
 
 
 class MSLVisitor(ast.NodeVisitor):
