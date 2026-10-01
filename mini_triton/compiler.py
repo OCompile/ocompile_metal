@@ -85,7 +85,7 @@ class IRBuilder(ast.NodeVisitor):
             name=self.new_ssa_name("%range"),
             type=TileType(dtype="int32", shape=(end - start,)),
         )
-        self.ir_nodes.append(MakeRangeOp(result=result, start=start, end=end))
+        self.ir_nodes.append(MakeRangeOp(result=result_val, start=start, end=end))
         return result_val
     
     def make_slice(self, base_val: Value, offsets: list[int], extents: list[int]) -> Value:
@@ -182,13 +182,14 @@ class IRBuilder(ast.NodeVisitor):
                 )
             if dim.step is not None:
                 raise NotImplementedError("Stepped slicing is not yet implemented.")
-            if dim.lower is None or dim.upper is None:
+            if dim.upper is None:
                 raise NotImplementedError(
-                    "Both slice bounds are required for now (e.g. `A_ptr[:16]`, "
-                    "not `A_ptr[:]` or `A_ptr[10:]`)."
+                    "An explicit upper bound is required for now (e.g. `A_ptr[:16]`); "
+                    "open-ended slices like `A_ptr[:]` or `A_ptr[10:]` are not yet implemented."
                 )
-            start = self._eval_const_int(dim.lower)
+            start = self._eval_const_int(dim.lower) if dim.lower is not None else 0
             stop = self._eval_const_int(dim.upper)
+
             offsets.append(start)
             extents.append(stop - start)
 
