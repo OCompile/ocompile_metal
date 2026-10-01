@@ -45,6 +45,12 @@ class IRBuilder(ast.NodeVisitor):
             return self.BINOP_MAP[op_type]
         raise NotImplementedError(f"Unsupported binary operator: {op_type.__name__}")
 
+    def _resolve_kwarg(self, node: ast.Call, name: str) -> Value | None:
+        for kw in node.keywords:
+            if kw.arg == name:
+                return self.visit(kw.value)
+        return None
+
     def _eval_const_int(self, node: ast.expr) -> int:
         if isinstance(node, ast.Constant):
             return node.value
@@ -116,7 +122,7 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(op)
         return result_val
 
-    def make_tile_load(self, ptr_val: Value) -> Value:
+    def make_tile_load(self, ptr_val: Value, mask_val: Value | None = None) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
         what a valid tile_load looks like."""
         result_val = Value(
@@ -128,7 +134,7 @@ class IRBuilder(ast.NodeVisitor):
                 layout=ptr_val.type.layout,
             )
         )
-        op = TileLoadOp(result=result_val, ptr=ptr_val)
+        op = TileLoadOp(result=result_val, ptr=ptr_val, mask=mask_val)
         self.ir_nodes.append(op)
         return result_val
     
@@ -174,8 +180,9 @@ class IRBuilder(ast.NodeVisitor):
         func_name = f"{node.func.value.id}.{node.func.attr}"
         
         if func_name == "tl.load":
-            arg_val = self.symbol_table[node.args[0].id]
-            return self.make_tile_load(arg_val)
+            arg_val = self.visit(node.args[0])
+            mask_val = self._resolve_kwarg(node, "mask")
+            return self.make_tile_load(arg_val, mask_val)
         
         if func_name == "tl.program_id":
             axis = node.args[0].value if node.args else 0
