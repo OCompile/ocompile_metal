@@ -8,6 +8,7 @@ from mini_triton.ir import (
     TileType, Value, IRNode, 
     MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp
 )
+from mini_triton.ir import unify_shapes
 
 class IRBuilder(ast.NodeVisitor):
     BINOP_MAP = {
@@ -61,14 +62,9 @@ class IRBuilder(ast.NodeVisitor):
                 name_hint: str = "binop") -> Value:
         """Build (and record) a TileBinOp. The one place that knows
         what a valid binary op looks like."""
-        # TODO: real broadcast-shape unification goes here once
-        # make_broadcast exists — for now, mirrors LHS type.
-        if lhs.type.shape != rhs.type.shape:
-            raise NotImplementedError(
-                f"shape mismatch {lhs.type.shape} vs {rhs.type.shape} "
-                f"— broadcasting not yet implemented"
-            )
-        result_type = lhs.type
+        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        result_type = TileType(dtype=lhs.type.dtype, shape=result_shape, memory_space=lhs.type.memory_space)
+
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
