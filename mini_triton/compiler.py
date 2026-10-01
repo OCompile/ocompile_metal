@@ -183,9 +183,9 @@ class IRBuilder(ast.NodeVisitor):
                 continue #no base_axis advance, no offsets entry
             
             if isinstance(dim, ast.Slice):
-                #resolve start/stop via slice.indice()
-                lower = self._eval_const_int(dim.lower) if dim.lower if not None else None
-                upper = self._eval_const_int(dim.upper) if dim.upper if not None else None
+                #resolve start/stop via slice.indices()
+                lower = self._eval_const_int(dim.lower) if dim.lower is not None else None
+                upper = self._eval_const_int(dim.upper) if dim.upper is not None else None
                 step = self._eval_const_int(dim.step) if dim.step is not None else None
 
                 if upper is not None:
@@ -194,18 +194,27 @@ class IRBuilder(ast.NodeVisitor):
                     length = base_val.type.shape[base_axis]
                 else:
                     raise NotImplementedError("Cannot resolve an open-ended upper bound against an unranked base.")
-                
+
                 start, stop, resolved_step = slice(lower, upper, step).indices(length)
-                if resolved_step != 1
+                if resolved_step != 1:
                     raise NotImplementedError("Stepped slicing is not yet implemented.")
+
+                if base_axis >= len(base_val.type.strides):
+                    raise NotImplementedError(
+                        f"Too many indexed dimensions for base of rank {len(base_val.type.strides)}"
+                    )
+
                 #append
                 offsets.append(start)
                 extents.append(stop - start)
                 strides.append(base_val.type.strides[base_axis])
                 base_axis += 1
                 continue
-            
-            raise NotImplementedError(f"... (got {ast.dump(dim)})")
+
+            raise NotImplementedError(
+                f"Only full slice indexing or newaxis is supported per dimension "
+                f"(got {ast.dump(dim)}) -- integer indexing and Ellipsis are not yet implemented."
+            )
             
 
             
