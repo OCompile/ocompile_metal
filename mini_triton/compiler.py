@@ -88,7 +88,7 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(MakeRangeOp(result=result_val, start=start, end=end))
         return result_val
     
-    def make_slice(self, base_val: Value, offsets: list[int], extents: list[int]) -> Value:
+    def make_slice(self, base_val: Value, offsets: list[int], extents: list[int], strides: list[int]) -> Value:
         """Build (and record) a TileSliceViewOp. The one place that knows
         what a valid slice view looks like."""
         result_val = Value(
@@ -96,7 +96,7 @@ class IRBuilder(ast.NodeVisitor):
             type=TileType(
                 dtype=base_val.type.dtype,
                 shape=tuple(extents),
-                strides=base_val.type.strides,
+                strides=tuple(strides),
                 memory_space=base_val.type.memory_space,
             ),
         )
@@ -173,27 +173,44 @@ class IRBuilder(ast.NodeVisitor):
 
         offsets: list[int] = []
         extents: list[int] = []
+        strides: list[int] = []
+        
+        base_axis = 0
         for dim in dims:
-            if not isinstance(dim, ast.Slice):
-                raise NotImplementedError(
-                    f"Only full slice indexing is supported per dimension "
-                    f"(got {ast.dump(dim)}) -- integer indexing, Ellipsis, and "
-                    f"newaxis are not yet implemented."
-                )
-            if dim.step is not None:
-                raise NotImplementedError("Stepped slicing is not yet implemented.")
-            if dim.upper is None:
-                raise NotImplementedError(
-                    "An explicit upper bound is required for now (e.g. `A_ptr[:16]`); "
-                    "open-ended slices like `A_ptr[:]` or `A_ptr[10:]` are not yet implemented."
-                )
-            start = self._eval_const_int(dim.lower) if dim.lower is not None else 0
-            stop = self._eval_const_int(dim.upper)
+            if isinstance(dim, ast.Constant) and dim.value is None:
+                extents.append(1)
+                strides.append(0)
+                continue #no base_axis advance, no offsets entry
+            
+            if isinstance(dim, ast.Slice):
+                #resolve start/stop via slice.indice()
+                lower = self._eval_const_int(dim.lower) if dim.lower if not None else None
+                upper = self._eval_const_int(dim.upper) if dim.upper if not None else None
+                step = self._eval_const_int(dim.step) if dim.step is not None else None
 
-            offsets.append(start)
-            extents.append(stop - start)
+                if upper is not None:
+                    length = upper
+                elif base_axis < len(base_val.type.shape):
+                    length = base_val.type.shape[base_axis]
+                else:
+                    raise NotImplementedError("Cannot resolve an open-ended upper bound against an unranked base.")
+                
+                start, stop, resolved_step = slice(lower, upper, step).indices(length)
+                if resolved_step != 1
+                    raise NotImplementedError("Stepped slicing is not yet implemented.")
+                #append
+                offsets.append(start)
+                extents.append(stop - start)
+                strides.append(base_val.type.strides[base_axis])
+                base_axis += 1
+                continue
+            
+            raise NotImplementedError(f"... (got {ast.dump(dim)})")
+            
 
-        return self.make_slice(base_val, offsets, extents)
+            
+
+        return self.make_slice(base_val, offsets, extents, strides)
 
 
 class MSLVisitor(ast.NodeVisitor):
