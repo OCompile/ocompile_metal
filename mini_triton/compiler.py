@@ -57,6 +57,22 @@ class IRBuilder(ast.NodeVisitor):
         tree = ast.parse(inspect.getsource(self.func))
         self.visit(tree)
         return self.ir_nodes
+    
+    def make_add_ptr(self, ptr_val: Value, offsets_val: Value) -> Value:
+        """Build (and record) an AddPtrOp. The one place that knows
+        what valid pointer arithmetic looks like."""
+        result_val = Value(
+            name=self.new_ssa_name("%ptr"),
+            type=TileType(
+                dtype=ptr_val.type.dtype,
+                shape=offsets_val.type.shape,
+                memory_space=ptr_val.type.memory_space,
+            )
+        )
+        self.ir_nodes.append(AddPtrOp(result=result_val, ptr=ptr_val, offsets=offsets_val))
+        return result_val
+
+
 
     def make_binop(self, op_symbol: str, lhs: Value, rhs: Value,
                 name_hint: str = "binop") -> Value:
@@ -141,6 +157,16 @@ class IRBuilder(ast.NodeVisitor):
         lhs_val: Value = self.visit(node.left)
         rhs_val: Value = self.visit(node.right)
         op_symbol = self.BINOP_MAP[type(node.op)]
+
+        if op_symbol == "+" and lhs_val.type.is_ptr and not rhs_val.type.is_ptr:
+            return self.make_add_ptr(lhs_val, rhs_val)
+        if op_symbol == "+" and rhs_val.type.is_ptr and not lhs_val.type.is_ptr:
+            return self.make_add_ptr(rhs_val, lhs_val)
+        if lhs_val.type.is_ptr or rhs_val.type.is_ptr:
+            raise NotImplementedError(
+                f"Unsupported pointer arithmetic: {op_symbol} between {lhs_val.type} and {rhs_val.type}"
+            )
+
         return self.make_binop(op_symbol, lhs_val, rhs_val)
     
     def visit_Call(self, node: ast.Call):
