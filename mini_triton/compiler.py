@@ -105,7 +105,7 @@ class IRBuilder(ast.NodeVisitor):
         result_val = Value(name=self.new_ssa_name("%cmp"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
-        
+
     def make_program_id(self, axis: int) -> Value:
         """Build (and record) a ProgramIdOp."""
         result = Value(name=self.new_ssa_name("%pid"), type=TileType(dtype="int32", shape=()))
@@ -136,6 +136,12 @@ class IRBuilder(ast.NodeVisitor):
         op = TileSliceViewOp(result=result_val, source=base_val, offsets=offsets, slice_shape=list(extents))
         self.ir_nodes.append(op)
         return result_val
+    
+    def make_store(self, ptr_val: Value, value_val: Value, mask_val: Value | None = None) -> None:
+        """Build (and record) a TileStoreOp. The one place that knows
+        what a valid store looks like."""
+        self.ir_nodes.append(TileStoreOp(ptr=ptr_val, value=value_val, mask=mask_val))
+
 
     def make_tile_load(self, ptr_val: Value, mask_val: Value | None = None) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
@@ -218,7 +224,21 @@ class IRBuilder(ast.NodeVisitor):
         op_symbol = self.COMPARE_MAP[type(node.ops[0])]
         return self.make_compare(op_symbol, lhs_val, rhs_val)
 
-    
+    def visit_Expr(self, node: ast.Expr):
+        if not isinstance(node.value, ast.Call):
+            return
+        call = node.value
+        func_name = f"{call.func.value.id}.{call.func.attr}"
+
+        if func_name == "tl.store":
+            ptr_val = self.visit(call.args[0])
+            value_val = self.visit(call.args[1])
+            mask_val = self._resolve_kwarg(call, "mask")
+            self.make_store(ptr_val, value_val, mask_val)
+            return
+
+        raise NotImplementedError(f"Unhandled expression-statement call: {func_name}")
+
     def visit_Subscript(self, node: ast.Subscript) -> Value:
         base_val = self.visit(node.value)
         dims = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
