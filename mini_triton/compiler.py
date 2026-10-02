@@ -24,6 +24,14 @@ class IRBuilder(ast.NodeVisitor):
         ast.RShift: ">>",
     }
 
+    COMPARE_MAP = {
+        ast.Lt: "<",
+        ast.LtE: "<=",
+        ast.Gt: ">",
+        ast.GtE: ">=",
+        ast.Eq: "==",
+    }
+
     def __init__(self, func, initial_symbol_table: dict[str, Value]):
         self.func = func
         self.symbol_table = dict(initial_symbol_table)
@@ -91,6 +99,13 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
     
+    def make_compare(self, op_symbol: str, lhs: Value, rhs: Value) -> Value:
+        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        result_type = TileType(dtype="bool", shape=result_shape, memory_space=lhs.type.memory_space)
+        result_val = Value(name=self.new_ssa_name("%cmp"), type=result_type)
+        self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
+        return result_val
+        
     def make_program_id(self, axis: int) -> Value:
         """Build (and record) a ProgramIdOp."""
         result = Value(name=self.new_ssa_name("%pid"), type=TileType(dtype="int32", shape=()))
@@ -195,7 +210,15 @@ class IRBuilder(ast.NodeVisitor):
 
         raise NotImplementedError(f"Unhandled call: {func_name}")
 
+    def visit_Compare(self, node: ast.Compare) -> Value:
+        if len(node.ops) != 1:
+            raise NotImplementedError("Only single comparisons are supported.")
+        lhs_val = self.visit(node.left)
+        rhs_val = self.visit(node.comparators[0])
+        op_symbol = self.COMPARE_MAP[type(node.ops[0])]
+        return self.make_compare(op_symbol, lhs_val, rhs_val)
 
+    
     def visit_Subscript(self, node: ast.Subscript) -> Value:
         base_val = self.visit(node.value)
         dims = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
