@@ -256,7 +256,9 @@ class IRBuilder(ast.NodeVisitor):
 
         if func_name == "tl.program_id":
             axis_node = self._extract_arg(node, 0, "axis")
-            axis = self._eval_const_int(axis_node) if axis_node is not None else 0
+            if axis_node is None:
+                raise NotImplementedError("tl.program_id requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
             return self.make_program_id(axis)
 
         if func_name == "tl.sum":
