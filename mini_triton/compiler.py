@@ -6,7 +6,8 @@ from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
     TileType, Value, IRNode, 
-    MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp
+    MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
+    ReduceOp, UnaryOp
 )
 from mini_triton.ir import unify_shapes
 
@@ -138,6 +139,17 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(ReduceOp(result=result_val, source=source, axis=axis, kind=kind))
         return result_val
 
+    def make_unary(self, operand: Value, kind: str) -> Value:
+        """Build (and record) a UnaryOp. Elementwise, so shape and dtype carry through."""
+        if operand.type.dtype not in ("float16", "float32"):
+            raise NotImplementedError(f"tl.{kind} requires a float operand, got {operand.type.dtype}")
+        result_val = Value(
+            name=self.new_ssa_name(f"%{kind}"),
+            type=TileType(dtype=operand.type.dtype, shape=operand.type.shape, memory_space=operand.type.memory_space),
+        )
+        self.ir_nodes.append(UnaryOp(result=result_val, operand=operand, kind=kind))
+        return result_val
+
     
     def make_slice(self, base_val: Value, offsets: list[int], extents: list[int], strides: list[int]) -> Value:
         """Build (and record) a TileSliceViewOp. The one place that knows
@@ -226,7 +238,8 @@ class IRBuilder(ast.NodeVisitor):
             return self.make_range(start, end)
 
         if func_name == "tl.exp":
-            continue
+            arg_val = self.visit(node.args[0])
+            return self.make_unary(arg_val, "exp")
 
         if func_name == "tl.load":
             arg_val = self.visit(node.args[0])
@@ -236,9 +249,9 @@ class IRBuilder(ast.NodeVisitor):
         if func_name == "tl.max":
             arg_val = self.visit(node.args[0])
             axis_node = self._extract_arg(node, 1, "axis")
-            axis = self._eval_const_int(axis_node) 
             if axis_node is None:
                 raise NotImplementedError("tl.max requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "max")
 
         if func_name == "tl.program_id":
@@ -249,9 +262,9 @@ class IRBuilder(ast.NodeVisitor):
         if func_name == "tl.sum":
             arg_val = self.visit(node.args[0])
             axis_node = self._extract_arg(node, 1, "axis")
-            axis = self._eval_const_int(axis_node) 
             if axis_node is None:
                 raise NotImplementedError("tl.sum requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "sum")
 
         

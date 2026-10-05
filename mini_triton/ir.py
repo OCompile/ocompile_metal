@@ -134,6 +134,12 @@ class ReduceOp(IRNode):
     kind: Literal["max", "sum"]
 
 @dataclass
+class UnaryOp(IRNode):
+    result: Value
+    operand: Value
+    kind: Literal["exp"]
+
+@dataclass
 class TileSliceViewOp(IRNode):
     result: Value
     source: Value
