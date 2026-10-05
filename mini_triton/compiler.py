@@ -234,9 +234,12 @@ class IRBuilder(ast.NodeVisitor):
             return self.make_tile_load(arg_val, mask_val)
         
         if func_name == "tl.max":
+            arg_val = self.visit(node.args[0])
             axis_node = self._extract_arg(node, 1, "axis")
-            axis = self._eval_const_int(axis_node) if axis_node is not None else 0
-            
+            axis = self._eval_const_int(axis_node) 
+            if axis_node is None:
+                raise NotImplementedError("tl.max requires an axis argument.")
+            return self.make_reduce(arg_val, axis, "max")
 
         if func_name == "tl.program_id":
             axis_node = self._extract_arg(node, 0, "axis")
@@ -244,7 +247,13 @@ class IRBuilder(ast.NodeVisitor):
             return self.make_program_id(axis)
 
         if func_name == "tl.sum":
-            continue
+            arg_val = self.visit(node.args[0])
+            axis_node = self._extract_arg(node, 1, "axis")
+            axis = self._eval_const_int(axis_node) 
+            if axis_node is None:
+                raise NotImplementedError("tl.sum requires an axis argument.")
+            return self.make_reduce(arg_val, axis, "sum")
+
         
 
 
