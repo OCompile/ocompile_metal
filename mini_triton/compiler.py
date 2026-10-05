@@ -762,7 +762,7 @@ def compile_kernel(
 
     extra_cflags = [
         "-O3",
-        "-std=c++17",
+        "-std=c++20",
         "-fobjc-arc",
         "-x", "objective-c++",
     ]
