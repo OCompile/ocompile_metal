@@ -23,10 +23,9 @@ class IRBuilder(ast.NodeVisitor):
         ast.RShift: ">>",
     }
 
-    def __init__(self, func, constexpr_args: dict):
+    def __init__(self, func, initial_symbol_table: dict[str, Value]):
         self.func = func
-        self.constexpr_args = constexpr_args
-        self.symbol_table = {}
+        self.symbol_table = dict(initial_symbol_table)
         self.ir_nodes = []
         self._ssa_counter = 0
 
@@ -46,33 +45,10 @@ class IRBuilder(ast.NodeVisitor):
         raise NotImplementedError(f"Unsupported binary operator: {op_type.__name__}")
 
     def build(self):
-        # 1. Inspect signature and initialize Symbol Table arguments
-        sig = inspect.signature(self.func)
-        for param_name in sig.parameters:
-            if param_name in self.constexpr_args:
-                val = self.constexpr_args[param_name]
-                self.symbol_table[param_name] = Value(
-                    name=str(val),
-                    type=TileType(dtype="int32"),
-                    is_constexpr=True,
-                    constant_val=val
-                )
-            else:
-                # Default assume matrix pointer for illustration
-                self.symbol_table[param_name] = Value(
-                    name=f"%{param_name}",
-                    type=TileType(
-                        dtype="float32",
-                        shape=(128, 128),
-                        memory_space="device",
-                    )
-                )
-
-        # 2. Parse AST body
         tree = ast.parse(inspect.getsource(self.func))
         self.visit(tree)
         return self.ir_nodes
-    
+
     def make_binop(self, op_symbol: str, lhs: Value, rhs: Value,
                 name_hint: str = "binop") -> Value:
         """Build (and record) a TileBinOp. The one place that knows

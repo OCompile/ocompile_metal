@@ -2,6 +2,7 @@
 import ast
 from dataclasses import dataclass
 import torch
+from mini_triton.ir import TileType, Value 
 
 DTYPE_MAP = {
     torch.float32: "float",
@@ -9,6 +10,15 @@ DTYPE_MAP = {
     torch.int32: "int",
     torch.int64: "long",
     torch.int8: "char",
+    torch.bool: "bool",
+}
+
+TORCH_DTYPE_TO_TILE_DTYPE = {
+    torch.float32: "float32",
+    torch.float16: "float16",
+    torch.int32: "int32",
+    torch.int64: "int64",
+    torch.int8: "int8",
     torch.bool: "bool",
 }
 
@@ -106,6 +116,8 @@ def build_signature(
 
     return specs
 
+
+
 def generate_msl_signature(specs: list[ArgSpec]) -> str:
     lines = []
     for spec in specs:
@@ -117,3 +129,70 @@ def generate_msl_signature(specs: list[ArgSpec]) -> str:
     lines.append("    uint simd_lane                     [[thread_index_in_simdgroup]],")
     lines.append("    uint simd_group                    [[simdgroup_index_in_threadgroup]]")
     return "\n".join(lines)
+
+
+def build_tile_signature(
+    runtime_arg_names: list[str],
+    runtime_values: tuple,
+    constexpr_arg_names: list[str],
+    constexpr_values: dict,
+) -> dict[str, Value]:
+    """
+    TileType-native replacement for signature.build_signature(). Same
+    call-time classification (isinstance checks on the actual argument
+    values), but the output is IR-native (Value/TileType) instead of the
+    MSL-ABI-flavored ArgSpec -- no buffer index, no msl_decl string here.
+    Those are lowering concerns, derived later from argument position when
+    something actually emits MSL from the IR.
+
+    Returns the full initial symbol table for IRBuilder: both runtime
+    (pointer/scalar) and constexpr entries.
+    """
+    if len(runtime_arg_names) != len(runtime_values):
+        raise ValueError(
+            f"Runtime argument count mismatch: expected {len(runtime_arg_names)}, "
+            f"got {len(runtime_values)}"
+        )
+
+    values: dict[str, Value] = {}
+    for name, val in zip(runtime_arg_names, runtime_values, strict=True):
+        if isinstance(val, torch.Tensor) and val.ndim == 0:
+            val = val.item()
+        if isinstance(val, torch.Tensor):
+            tile_type = TileType(
+                dtype=TORCH_DTYPE_TO_TILE_DTYPE[val.dtype],
+                shape=(),
+                memory_space="device",
+            )
+        elif isinstance(val, bool):
+            tile_type = TileType(dtype="bool", shape=())
+        elif isinstance(val, int):
+            tile_type = TileType(dtype="int32", shape=())
+        elif isinstance(val, float):
+            tile_type = TileType(dtype="float32", shape=())
+        else:
+            raise NotImplementedError(f"Unsupported runtime argument type for '{name}': {type(val)}")
+
+        values[name] = Value(name=f"%{name}", type=tile_type)
+
+    for name in constexpr_arg_names:
+        if name not in constexpr_values:
+            raise ValueError(f"Missing value for constexpr argument '{name}'")
+        val = constexpr_values[name]
+        if isinstance(val, bool):
+            dtype = "bool"
+        elif isinstance(val, int):
+            dtype = "int32"
+        elif isinstance(val, float):
+            dtype = "float32"
+        else:
+            raise NotImplementedError(f"Unsupported constexpr type for '{name}': {type(val)}")
+
+        values[name] = Value(
+            name=str(val),
+            type=TileType(dtype=dtype),
+            is_constexpr=True,
+            constant_val=val,
+        )
+
+    return values
