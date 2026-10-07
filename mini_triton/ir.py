@@ -13,6 +13,8 @@ from typing import List, Optional, Tuple, Any, Union, Literal
 # 1. Types & Metadata
 # -----------------------------------------------------------------------------
 
+SUPPORTED_DTYPES = frozenset({"float32", "float16", "int32", "int64", "int8", "bool"})
+
 @dataclass(frozen=True)
 class TileType:
     dtype: str
@@ -23,6 +25,8 @@ class TileType:
     layout: str = "row_major"
 
     def __post_init__(self):
+        if self.dtype not in SUPPORTED_DTYPES:
+            raise ValueError(f"Unsupported dtype: {self.dtype!r}")
         if self.shape and not self.strides:
             # contiguous row-major default, mirrors numpy/torch
             computed = []
@@ -53,7 +57,7 @@ class TileType:
             "int8": "char",
             "bool": "bool",
         }
-        return type_map.get(self.dtype, self.dtype)
+        return type_map[self.dtype]
 
     def __repr__(self) -> str:
         ptr_str = "ptr<" if self.is_ptr else ""

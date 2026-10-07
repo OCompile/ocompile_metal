@@ -100,6 +100,11 @@ class IRBuilder(ast.NodeVisitor):
                 name_hint: str = "binop") -> Value:
         """Build (and record) a TileBinOp. The one place that knows
         what a valid binary op looks like."""
+        if lhs.type.dtype != rhs.type.dtype:
+            raise NotImplementedError(
+                f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
+                f"— dtype promotion not yet implemented"
+            )
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
         result_type = TileType(dtype=lhs.type.dtype, shape=result_shape, memory_space=lhs.type.memory_space)
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
@@ -107,6 +112,11 @@ class IRBuilder(ast.NodeVisitor):
         return result_val
     
     def make_compare(self, op_symbol: str, lhs: Value, rhs: Value) -> Value:
+        if lhs.type.dtype != rhs.type.dtype:
+            raise NotImplementedError(
+                f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
+                f"— dtype promotion not yet implemented"
+            )
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
         result_type = TileType(dtype="bool", shape=result_shape, memory_space=lhs.type.memory_space)
         result_val = Value(name=self.new_ssa_name("%cmp"), type=result_type)
@@ -281,11 +291,6 @@ class IRBuilder(ast.NodeVisitor):
             axis = self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "sum")
 
-        
-
-
-
-        
 
         raise NotImplementedError(f"Unhandled call: {func_name}")
 
