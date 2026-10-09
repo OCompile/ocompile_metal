@@ -158,3 +158,23 @@ class ProgramIdOp(IRNode):
     axis: int
 
 
+# -----------------------------------------------------------------------------
+# 5. Helper functions
+# -----------------------------------------------------------------------------
+
+def unify_shapes(shape_a: tuple[int, ...], shape_b: tuple[int, ...]) -> tuple[int, ...]:
+    rank = max(len(shape_a), len(shape_b))
+    padded_a = (1,) * (rank - len(shape_a)) + shape_a
+    padded_b = (1,) * (rank - len(shape_b)) + shape_b
+
+    result = []
+    for a, b in zip(padded_a, padded_b):
+        if a == b:
+            result.append(a)
+        elif a == 1:
+            result.append(b)
+        elif b == 1:
+            result.append(a)
+        else:
+            raise NotImplementedError(f"shapes {shape_a} and {shape_b} are not broadcastable")
+    return tuple(result)

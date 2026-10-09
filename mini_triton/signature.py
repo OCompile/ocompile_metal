@@ -161,7 +161,7 @@ def build_tile_signature(
         if isinstance(val, torch.Tensor):
             tile_type = TileType(
                 dtype=TORCH_DTYPE_TO_TILE_DTYPE[val.dtype],
-                shape=(),
+                shape=tuple(val.shape),
                 memory_space="device",
             )
         elif isinstance(val, bool):
