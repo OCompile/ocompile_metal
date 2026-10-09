@@ -152,3 +152,9 @@ class TileStoreOp(IRNode):
     value: Value          # Tensor SSA value to store
     mask: Optional[Value] = None
 
+@dataclass
+class ProgramIdOp(IRNode):
+    result: Value
+    axis: int
+
+

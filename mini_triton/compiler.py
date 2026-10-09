@@ -6,7 +6,7 @@ from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
     TileType, Value, IRNode, 
-    MakeRangeOp, AddPtrOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp
+    MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp
 )
 
 class IRBuilder(ast.NodeVisitor):
@@ -37,12 +37,20 @@ class IRBuilder(ast.NodeVisitor):
         name = f"{prefix}{self._ssa_counter}"
         self._ssa_counter += 1
         return name
-
+    
     def _map_binop(self, op: ast.operator) -> str:
         op_type = type(op)
         if op_type in self.BINOP_MAP:
             return self.BINOP_MAP[op_type]
         raise NotImplementedError(f"Unsupported binary operator: {op_type.__name__}")
+
+    def _eval_const_int(self, node: ast.expr) -> int:
+        if isinstance(node, ast.Constant):
+            return node.value
+        val = self.visit(node)
+        if not val.is_constexpr:
+            raise NotImplementedError(f"Expected a constant, got {ast.dump(node)}")
+        return val.constant_val
 
     def build(self):
         tree = ast.parse(inspect.getsource(self.func))
@@ -65,6 +73,21 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(TileBinOp(result=res_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return res_val
     
+    def make_program_id(self, axis: int) -> Value:
+        """Build (and record) a ProgramIdOp."""
+        result = Value(name=self.new_ssa_name("%pid"), type=TileType(dtype="int32", shape=()))
+        self.ir_nodes.append(ProgramIdOp(result=result, axis=axis))
+        return result
+
+    def make_range(self, start: int, end: int) -> Value:
+        """Build (and record) a MakeRangeOp."""
+        result = Value(
+            name=self.new_ssa_name("%range"),
+            type=TileType(dtype="int32", shape=(end - start,)),
+        )
+        self.ir_nodes.append(MakeRangeOp(result=result, start=start, end=end))
+        return result
+
     def make_tile_load(self, ptr_val: Value) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
         what a valid tile_load looks like."""
@@ -111,9 +134,21 @@ class IRBuilder(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call):
         # Handles: tl.load(A_slice)
         func_name = f"{node.func.value.id}.{node.func.attr}"
+        
         if func_name == "tl.load":
             arg_val = self.symbol_table[node.args[0].id]
             return self.make_tile_load(arg_val)
+        
+        if func_name == "tl.program_id":
+            axis = node.args[0].value if node.args else 0
+            return self.make_program_id(axis)
+
+        if func_name == "tl.arange":
+            start = self._eval_const_int(node.args[0])
+            end = self._eval_const_int(node.args[1])
+            return self.make_range(start, end)
+
+        raise NotImplementedError(f"Unhandled call: {func_name}")
 
 
     def visit_Subscript(self, node: ast.Subscript):
