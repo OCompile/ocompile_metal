@@ -24,6 +24,14 @@ class IRBuilder(ast.NodeVisitor):
         ast.RShift: ">>",
     }
 
+    COMPARE_MAP = {
+        ast.Lt: "<",
+        ast.LtE: "<=",
+        ast.Gt: ">",
+        ast.GtE: ">=",
+        ast.Eq: "==",
+    }
+
     def __init__(self, func, initial_symbol_table: dict[str, Value]):
         self.func = func
         self.symbol_table = dict(initial_symbol_table)
@@ -45,6 +53,12 @@ class IRBuilder(ast.NodeVisitor):
             return self.BINOP_MAP[op_type]
         raise NotImplementedError(f"Unsupported binary operator: {op_type.__name__}")
 
+    def _resolve_kwarg(self, node: ast.Call, name: str) -> Value | None:
+        for kw in node.keywords:
+            if kw.arg == name:
+                return self.visit(kw.value)
+        return None
+
     def _eval_const_int(self, node: ast.expr) -> int:
         if isinstance(node, ast.Constant):
             return node.value
@@ -57,6 +71,22 @@ class IRBuilder(ast.NodeVisitor):
         tree = ast.parse(inspect.getsource(self.func))
         self.visit(tree)
         return self.ir_nodes
+    
+    def make_add_ptr(self, ptr_val: Value, offsets_val: Value) -> Value:
+        """Build (and record) an AddPtrOp. The one place that knows
+        what valid pointer arithmetic looks like."""
+        result_val = Value(
+            name=self.new_ssa_name("%ptr"),
+            type=TileType(
+                dtype=ptr_val.type.dtype,
+                shape=offsets_val.type.shape,
+                memory_space=ptr_val.type.memory_space,
+            )
+        )
+        self.ir_nodes.append(AddPtrOp(result=result_val, ptr=ptr_val, offsets=offsets_val))
+        return result_val
+
+
 
     def make_binop(self, op_symbol: str, lhs: Value, rhs: Value,
                 name_hint: str = "binop") -> Value:
@@ -69,6 +99,13 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
     
+    def make_compare(self, op_symbol: str, lhs: Value, rhs: Value) -> Value:
+        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        result_type = TileType(dtype="bool", shape=result_shape, memory_space=lhs.type.memory_space)
+        result_val = Value(name=self.new_ssa_name("%cmp"), type=result_type)
+        self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
+        return result_val
+
     def make_program_id(self, axis: int) -> Value:
         """Build (and record) a ProgramIdOp."""
         result = Value(name=self.new_ssa_name("%pid"), type=TileType(dtype="int32", shape=()))
@@ -99,8 +136,14 @@ class IRBuilder(ast.NodeVisitor):
         op = TileSliceViewOp(result=result_val, source=base_val, offsets=offsets, slice_shape=list(extents))
         self.ir_nodes.append(op)
         return result_val
+    
+    def make_store(self, ptr_val: Value, value_val: Value, mask_val: Value | None = None) -> None:
+        """Build (and record) a TileStoreOp. The one place that knows
+        what a valid store looks like."""
+        self.ir_nodes.append(TileStoreOp(ptr=ptr_val, value=value_val, mask=mask_val))
 
-    def make_tile_load(self, ptr_val: Value) -> Value:
+
+    def make_tile_load(self, ptr_val: Value, mask_val: Value | None = None) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
         what a valid tile_load looks like."""
         result_val = Value(
@@ -112,7 +155,7 @@ class IRBuilder(ast.NodeVisitor):
                 layout=ptr_val.type.layout,
             )
         )
-        op = TileLoadOp(result=result_val, ptr=ptr_val)
+        op = TileLoadOp(result=result_val, ptr=ptr_val, mask=mask_val)
         self.ir_nodes.append(op)
         return result_val
     
@@ -141,6 +184,16 @@ class IRBuilder(ast.NodeVisitor):
         lhs_val: Value = self.visit(node.left)
         rhs_val: Value = self.visit(node.right)
         op_symbol = self.BINOP_MAP[type(node.op)]
+
+        if op_symbol == "+" and lhs_val.type.is_ptr and not rhs_val.type.is_ptr:
+            return self.make_add_ptr(lhs_val, rhs_val)
+        if op_symbol == "+" and rhs_val.type.is_ptr and not lhs_val.type.is_ptr:
+            return self.make_add_ptr(rhs_val, lhs_val)
+        if lhs_val.type.is_ptr or rhs_val.type.is_ptr:
+            raise NotImplementedError(
+                f"Unsupported pointer arithmetic: {op_symbol} between {lhs_val.type} and {rhs_val.type}"
+            )
+
         return self.make_binop(op_symbol, lhs_val, rhs_val)
     
     def visit_Call(self, node: ast.Call):
@@ -148,8 +201,9 @@ class IRBuilder(ast.NodeVisitor):
         func_name = f"{node.func.value.id}.{node.func.attr}"
         
         if func_name == "tl.load":
-            arg_val = self.symbol_table[node.args[0].id]
-            return self.make_tile_load(arg_val)
+            arg_val = self.visit(node.args[0])
+            mask_val = self._resolve_kwarg(node, "mask")
+            return self.make_tile_load(arg_val, mask_val)
         
         if func_name == "tl.program_id":
             axis = node.args[0].value if node.args else 0
@@ -162,6 +216,28 @@ class IRBuilder(ast.NodeVisitor):
 
         raise NotImplementedError(f"Unhandled call: {func_name}")
 
+    def visit_Compare(self, node: ast.Compare) -> Value:
+        if len(node.ops) != 1:
+            raise NotImplementedError("Only single comparisons are supported.")
+        lhs_val = self.visit(node.left)
+        rhs_val = self.visit(node.comparators[0])
+        op_symbol = self.COMPARE_MAP[type(node.ops[0])]
+        return self.make_compare(op_symbol, lhs_val, rhs_val)
+
+    def visit_Expr(self, node: ast.Expr):
+        if not isinstance(node.value, ast.Call):
+            return
+        call = node.value
+        func_name = f"{call.func.value.id}.{call.func.attr}"
+
+        if func_name == "tl.store":
+            ptr_val = self.visit(call.args[0])
+            value_val = self.visit(call.args[1])
+            mask_val = self._resolve_kwarg(call, "mask")
+            self.make_store(ptr_val, value_val, mask_val)
+            return
+
+        raise NotImplementedError(f"Unhandled expression-statement call: {func_name}")
 
     def visit_Subscript(self, node: ast.Subscript) -> Value:
         base_val = self.visit(node.value)
