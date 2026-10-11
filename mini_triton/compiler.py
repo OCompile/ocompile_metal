@@ -6,7 +6,8 @@ from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
     TileType, Value, IRNode, 
-    MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp
+    MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
+    ReduceOp, UnaryOp
 )
 from mini_triton.ir import unify_shapes
 
@@ -66,6 +67,15 @@ class IRBuilder(ast.NodeVisitor):
         if not val.is_constexpr:
             raise NotImplementedError(f"Expected a constant, got {ast.dump(node)}")
         return val.constant_val
+    
+    def _extract_arg(self, node: ast.Call, pos: int, kw_name: str) -> ast.expr | None:
+        if len(node.args) > pos:
+            return node.args[pos]
+        for kw in node.keywords:
+            if kw.arg == kw_name:
+                return kw.value
+        return None
+
 
     def build(self):
         tree = ast.parse(inspect.getsource(self.func))
@@ -86,15 +96,12 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(AddPtrOp(result=result_val, ptr=ptr_val, offsets=offsets_val))
         return result_val
 
-
-
     def make_binop(self, op_symbol: str, lhs: Value, rhs: Value,
                 name_hint: str = "binop") -> Value:
         """Build (and record) a TileBinOp. The one place that knows
         what a valid binary op looks like."""
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
         result_type = TileType(dtype=lhs.type.dtype, shape=result_shape, memory_space=lhs.type.memory_space)
-
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
@@ -121,6 +128,29 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(MakeRangeOp(result=result_val, start=start, end=end))
         return result_val
     
+    def make_reduce(self, source: Value, axis: int, kind: str) -> Value:
+        """Build (and record) a ReduceOp with keep-dims semantics."""
+        shape = list(source.type.shape)
+        shape[axis] = 1
+        result_val = Value(
+            name=self.new_ssa_name(f"%{kind}"),
+            type=TileType(dtype=source.type.dtype, shape=tuple(shape), memory_space=source.type.memory_space),
+        )
+        self.ir_nodes.append(ReduceOp(result=result_val, source=source, axis=axis, kind=kind))
+        return result_val
+
+    def make_unary(self, operand: Value, kind: str) -> Value:
+        """Build (and record) a UnaryOp. Elementwise, so shape and dtype carry through."""
+        if operand.type.dtype not in ("float16", "float32"):
+            raise NotImplementedError(f"tl.{kind} requires a float operand, got {operand.type.dtype}")
+        result_val = Value(
+            name=self.new_ssa_name(f"%{kind}"),
+            type=TileType(dtype=operand.type.dtype, shape=operand.type.shape, memory_space=operand.type.memory_space),
+        )
+        self.ir_nodes.append(UnaryOp(result=result_val, operand=operand, kind=kind))
+        return result_val
+
+    
     def make_slice(self, base_val: Value, offsets: list[int], extents: list[int], strides: list[int]) -> Value:
         """Build (and record) a TileSliceViewOp. The one place that knows
         what a valid slice view looks like."""
@@ -141,6 +171,8 @@ class IRBuilder(ast.NodeVisitor):
         """Build (and record) a TileStoreOp. The one place that knows
         what a valid store looks like."""
         self.ir_nodes.append(TileStoreOp(ptr=ptr_val, value=value_val, mask=mask_val))
+    
+
 
 
     def make_tile_load(self, ptr_val: Value, mask_val: Value | None = None) -> Value:
@@ -200,19 +232,48 @@ class IRBuilder(ast.NodeVisitor):
         # Handles: tl.load(A_slice)
         func_name = f"{node.func.value.id}.{node.func.attr}"
         
+        if func_name == "tl.arange":
+            start = self._eval_const_int(node.args[0])
+            end = self._eval_const_int(node.args[1])
+            return self.make_range(start, end)
+
+        if func_name == "tl.exp":
+            arg_val = self.visit(node.args[0])
+            return self.make_unary(arg_val, "exp")
+
         if func_name == "tl.load":
             arg_val = self.visit(node.args[0])
             mask_val = self._resolve_kwarg(node, "mask")
             return self.make_tile_load(arg_val, mask_val)
         
+        if func_name == "tl.max":
+            arg_val = self.visit(node.args[0])
+            axis_node = self._extract_arg(node, 1, "axis")
+            if axis_node is None:
+                raise NotImplementedError("tl.max requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
+            return self.make_reduce(arg_val, axis, "max")
+
         if func_name == "tl.program_id":
-            axis = node.args[0].value if node.args else 0
+            axis_node = self._extract_arg(node, 0, "axis")
+            if axis_node is None:
+                raise NotImplementedError("tl.program_id requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
             return self.make_program_id(axis)
 
-        if func_name == "tl.arange":
-            start = self._eval_const_int(node.args[0])
-            end = self._eval_const_int(node.args[1])
-            return self.make_range(start, end)
+        if func_name == "tl.sum":
+            arg_val = self.visit(node.args[0])
+            axis_node = self._extract_arg(node, 1, "axis")
+            if axis_node is None:
+                raise NotImplementedError("tl.sum requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
+            return self.make_reduce(arg_val, axis, "sum")
+
+        
+
+
+
+        
 
         raise NotImplementedError(f"Unhandled call: {func_name}")
 
@@ -701,7 +762,7 @@ def compile_kernel(
 
     extra_cflags = [
         "-O3",
-        "-std=c++17",
+        "-std=c++20",
         "-fobjc-arc",
         "-x", "objective-c++",
     ]

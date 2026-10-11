@@ -7,7 +7,7 @@ Inspired by MLIR concepts (Values, Types, Operations).
 
 import dataclasses
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple, Any, Union
+from typing import List, Optional, Tuple, Any, Union, Literal
 
 # -----------------------------------------------------------------------------
 # 1. Types & Metadata
@@ -127,6 +127,19 @@ class AddPtrOp(IRNode):
     offsets: Value        # Offset index tensor SSA value
 
 @dataclass
+class ReduceOp(IRNode):
+    result: Value
+    source: Value
+    axis: int 
+    kind: Literal["max", "sum"]
+
+@dataclass
+class UnaryOp(IRNode):
+    result: Value
+    operand: Value
+    kind: Literal["exp"]
+
+@dataclass
 class TileSliceViewOp(IRNode):
     result: Value
     source: Value
@@ -138,6 +151,7 @@ class TileLoadOp(IRNode):
     result: Value         # Loaded tensor SSA value
     ptr: Value            # Source pointer SSA value
     mask: Optional[Value] = None
+    other: Optional[float] = None  # Value for masked-out lanes
 
 @dataclass
 class TileBinOp(IRNode):
