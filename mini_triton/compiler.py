@@ -294,6 +294,8 @@ class IRBuilder(ast.NodeVisitor):
         return self.make_slice(base_val, offsets, extents, strides)
 
 
+# class IRVisitor()
+
 class MSLVisitor(ast.NodeVisitor):
     TRITON_DTYPE_MAP = {
         "float32": "float",
@@ -579,6 +581,12 @@ class MSLVisitor(ast.NodeVisitor):
         # already scope their own body_lines correctly. This just concatenates.
         return "\n    ".join(list(self.pre_lines) + self.body_lines)
 
+def generate_ir(
+    fn_def: ast.FunctionDef,  
+    args: dict 
+) -> IRNode:
+    
+    pass
 
 def generate_msl(
     fn_def: ast.FunctionDef,

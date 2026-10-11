@@ -80,7 +80,7 @@ def get_kernel_param_types(fn_def: ast.FunctionDef) -> tuple[list[str], list[str
 def build_signature(
     runtime_arg_names: list[str], 
     runtime_values: tuple
-) -> list[ArgSpec]:
+) -> dict:
     """
     Builds ArgSpec metadata exclusively for runtime parameters.
     """
@@ -90,30 +90,9 @@ def build_signature(
             f"runtime arguments ({runtime_arg_names}), but received {len(runtime_values)} values."
         )
 
-    specs = []
+    specs = {}
     for i, (name, val) in enumerate(zip(runtime_arg_names, runtime_values, strict=True)):
-        if isinstance(val, torch.Tensor) and val.ndim == 0:
-            val = val.item()
-
-        if isinstance(val, torch.Tensor):
-            kind = "pointer"
-            dtype = val.dtype
-        elif isinstance(val, bool):
-            kind = "scalar_bool"
-            dtype = torch.bool
-        elif isinstance(val, int):
-            kind = "scalar_int"
-            dtype = torch.int32
-        elif isinstance(val, float):
-            kind = "scalar_float"
-            dtype = torch.float32
-        else:
-            raise NotImplementedError(
-                f"Unsupported runtime argument type for '{name}': {type(val)}"
-            )
-
-        specs.append(ArgSpec(name=name, kind=kind, dtype=dtype, index=i))
-
+        specs[name] = val
     return specs
 
 
