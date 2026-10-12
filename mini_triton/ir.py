@@ -165,6 +165,12 @@ class TileBinOp(IRNode):
     op: str   # "+", "-", "*", ...
 
 @dataclass
+class DotOp(IRNode):
+    result: Value
+    lhs: Value   # shape (M, K)
+    rhs: Value   # shape (K, N)
+
+@dataclass
 class TileStoreOp(IRNode):
     ptr: Value            # Target pointer SSA value
     value: Value          # Tensor SSA value to store
