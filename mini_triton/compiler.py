@@ -82,6 +82,20 @@ class IRBuilder(ast.NodeVisitor):
         self.visit(tree)
         return self.ir_nodes
     
+    def _build_region(self, stmts: list[ast.stmt]) -> list[IRNode]:
+        """Visits a block of statements (a for-loop body, an if/else branch)
+        against a fresh ir_nodes buffer, so its ops nest inside the region's
+        owning op (ForOp/IfOp) instead of flattening into the surrounding
+        scope, then restores the outer buffer. Doesn't touch symbol_table --
+        callers bind/unbind whatever temporary names the region needs."""
+        outer_ir_nodes = self.ir_nodes
+        self.ir_nodes = []
+        for stmt in stmts:
+            self.visit(stmt)
+        region_nodes = self.ir_nodes
+        self.ir_nodes = outer_ir_nodes
+        return region_nodes
+    
     def make_add_ptr(self, ptr_val: Value, offsets_val: Value) -> Value:
         """Build (and record) an AddPtrOp. The one place that knows
         what valid pointer arithmetic looks like."""
@@ -246,7 +260,55 @@ class IRBuilder(ast.NodeVisitor):
         op = TileLoadOp(result=result_val, ptr=ptr_val, mask=mask_val)
         self.ir_nodes.append(op)
         return result_val
-    
+
+    def make_if_op(self, condition: Value, then_body: list[IRNode], else_body: list[IRNode]) -> IfOp:
+        """Build (and record) an IfOp. The one place that knows what a valid
+        conditional looks like -- v1 is statement-only, so the only rule is
+        that the condition must be bool-typed; there's nothing else to
+        validate since nothing merges across branches yet."""
+        if condition.type.dtype != "bool":
+            raise NotImplementedError(f"if condition must be bool-typed, got {condition.type.dtype}")
+        op = IfOp(condition=condition, then_body=then_body, else_body=else_body)
+        self.ir_nodes.append(op)
+        return op
+
+    def make_for_op(
+        self,
+        start: int,
+        stop: int,
+        step: int,
+        induction_var: Value,
+        iter_args: list[Value],
+        yielded: list[Value],
+        names: list[str],
+        body: list[IRNode],
+    ) -> ForOp:
+        """Build (and record) a ForOp. The one place that knows what a valid
+        loop nest looks like: each yielded value must match its iter_arg's
+        dtype and shape exactly -- a loop-carried variable can't silently
+        change type between iterations (mirrors MLIR's scf.for verifier,
+        which requires yielded types to equal the iter_arg types)."""
+        result_values = []
+        for name, iter_arg, yielded_val in zip(names, iter_args, yielded):
+            if yielded_val.type.dtype != iter_arg.type.dtype or yielded_val.type.shape != iter_arg.type.shape:
+                raise NotImplementedError(
+                    f"loop-carried variable '{name}' changed type across iterations: "
+                    f"{iter_arg.type} -> {yielded_val.type}"
+                )
+            result_values.append(Value(name=self.new_ssa_name(f"%{name}"), type=yielded_val.type))
+
+        op = ForOp(
+            result_values=result_values,
+            start=start,
+            stop=stop,
+            step=step,
+            induction_var=induction_var,
+            iter_args=iter_args,
+            yielded=yielded,
+            body=body,
+        )
+        self.ir_nodes.append(op)
+        return op
 
     def visit_Assign(self, node: ast.Assign):
         # Handles: target = expr (e.g. A_slice = A_ptr[:16, :16])
@@ -296,24 +358,9 @@ class IRBuilder(ast.NodeVisitor):
                 )
         return [name for name in assigned if name in self.symbol_table]
 
-    def _build_region(self, stmts: list[ast.stmt]) -> list[IRNode]:
-        """Visits a block of statements (a for-loop body, an if/else branch)
-        against a fresh ir_nodes buffer, so its ops nest inside the region's
-        owning op (ForOp/IfOp) instead of flattening into the surrounding
-        scope, then restores the outer buffer. Doesn't touch symbol_table --
-        callers bind/unbind whatever temporary names the region needs."""
-        outer_ir_nodes = self.ir_nodes
-        self.ir_nodes = []
-        for stmt in stmts:
-            self.visit(stmt)
-        region_nodes = self.ir_nodes
-        self.ir_nodes = outer_ir_nodes
-        return region_nodes
 
     def visit_If(self, node: ast.If):
         cond_val = self.visit(node.test)
-        if cond_val.type.dtype != "bool":
-            raise NotImplementedError(f"if condition must be bool-typed, got {cond_val.type.dtype}")
 
         reassigned = self._find_reassigned_names(node.body) + self._find_reassigned_names(node.orelse)
         if reassigned:
@@ -325,7 +372,7 @@ class IRBuilder(ast.NodeVisitor):
         then_body = self._build_region(node.body)
         else_body = self._build_region(node.orelse)
 
-        self.ir_nodes.append(IfOp(condition=cond_val, then_body=then_body, else_body=else_body))
+        self.make_if_op(cond_val, then_body, else_body)
 
     def visit_For(self, node: ast.For):
         # Constexpr bounds only: node.iter must literally be range(...).
@@ -363,25 +410,9 @@ class IRBuilder(ast.NodeVisitor):
         yielded = [self.symbol_table[name] for name in carried_names]
         del self.symbol_table[target_name]
 
-        result_values = []
-        for name, yielded_val in zip(carried_names, yielded):
-            result_val = Value(
-                name=self.new_ssa_name(f"%{name}"),
-                type=yielded_val.type,
-            )
-            result_values.append(result_val)
+        for_op = self.make_for_op(start, stop, step, induction_var, iter_args, yielded, carried_names, body_nodes)
+        for name, result_val in zip(carried_names, for_op.result_values):
             self.symbol_table[name] = result_val
-
-        self.ir_nodes.append(ForOp(
-            result_values=result_values,
-            start=start,
-            stop=stop,
-            step=step,
-            induction_var=induction_var,
-            iter_args=iter_args,
-            yielded=yielded,
-            body=body_nodes,
-        ))
 
     def visit_Constant(self, node: ast.Constant) -> Value:
         val = node.value
