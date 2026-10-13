@@ -39,6 +39,11 @@ def accumulate_loop_with_local(acc, BLOCK_K: tl.constexpr):
         acc = tmp
 
 
+def dynamic_slice_loop(A_ptr, BLOCK_K: tl.constexpr):
+    for k in range(0, 64, BLOCK_K):
+        a = A_ptr[0:16, k:k + BLOCK_K]
+
+
 def make_builder(func, runtime_values: tuple, constexpr_values: dict) -> IRBuilder:
     fn_def = ast.parse(inspect.getsource(func)).body[0]
     runtime_names, constexpr_names = get_kernel_param_types(fn_def)
@@ -140,8 +145,27 @@ def test_for_loop_excludes_purely_local_names_from_loop_carried():
     assert for_op.iter_args[0].name == "%acc"
 
 
+def test_for_loop_slice_resolves_dynamic_offset_with_static_extent():
+    A_ptr = torch.randn(128, 128, dtype=torch.float32)
+    builder = make_builder(dynamic_slice_loop, (A_ptr,), {"BLOCK_K": 16})
+    nodes = builder.build()
+
+    for_op = nodes[0]
+    assert [type(n) for n in for_op.body] == [TileSliceViewOp]
+    slice_op = for_op.body[0]
+
+    # First axis: plain compile-time slice (0:16), unaffected by this change.
+    # Second axis: offset is the induction variable itself (a Value, not an
+    # int), but the extent (k+BLOCK_K - k == BLOCK_K) still resolves to a
+    # static int, since TileType.shape must be compile-time-known.
+    assert slice_op.offsets == [0, for_op.induction_var]
+    assert slice_op.slice_shape == [16, 16]
+    assert slice_op.result.type.shape == (16, 16)
+
+
 if __name__ == "__main__":
     test_slice_then_load_builds_expected_ir()
     test_binop_resolves_named_operands()
     test_for_loop_builds_forop_with_correct_iter_args_and_results()
     test_for_loop_excludes_purely_local_names_from_loop_carried()
+    test_for_loop_slice_resolves_dynamic_offset_with_static_extent()

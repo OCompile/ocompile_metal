@@ -39,15 +39,23 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes = []
         self._ssa_counter = 0
 
-    def visit_FunctionDef(self, node: ast.FunctionDef):
-        for stmt in node.body:
-            self.visit(stmt)
+    # -------------------------------------------------------------------
+    # Helpers: AST-extraction utilities, region/scoping plumbing, and the
+    # make_* builders ("the one place that knows what a valid X looks
+    # like" -- construction + validity checks, kept separate from the
+    # visit_* dispatch/scoping layer below).
+    # -------------------------------------------------------------------
+
+    def build(self):
+        tree = ast.parse(inspect.getsource(self.func))
+        self.visit(tree)
+        return self.ir_nodes
 
     def new_ssa_name(self, prefix: str = "%") -> str:
         name = f"{prefix}{self._ssa_counter}"
         self._ssa_counter += 1
         return name
-    
+
     def _map_binop(self, op: ast.operator) -> str:
         op_type = type(op)
         if op_type in self.BINOP_MAP:
@@ -67,7 +75,7 @@ class IRBuilder(ast.NodeVisitor):
         if not val.is_constexpr:
             raise NotImplementedError(f"Expected a constant, got {ast.dump(node)}")
         return val.constant_val
-    
+
     def _extract_arg(self, node: ast.Call, pos: int, kw_name: str) -> ast.expr | None:
         if len(node.args) > pos:
             return node.args[pos]
@@ -76,12 +84,6 @@ class IRBuilder(ast.NodeVisitor):
                 return kw.value
         return None
 
-
-    def build(self):
-        tree = ast.parse(inspect.getsource(self.func))
-        self.visit(tree)
-        return self.ir_nodes
-    
     def _build_region(self, stmts: list[ast.stmt]) -> list[IRNode]:
         """Visits a block of statements (a for-loop body, an if/else branch)
         against a fresh ir_nodes buffer, so its ops nest inside the region's
@@ -95,20 +97,60 @@ class IRBuilder(ast.NodeVisitor):
         region_nodes = self.ir_nodes
         self.ir_nodes = outer_ir_nodes
         return region_nodes
-    
-    def make_add_ptr(self, ptr_val: Value, offsets_val: Value) -> Value:
-        """Build (and record) an AddPtrOp. The one place that knows
-        what valid pointer arithmetic looks like."""
-        result_val = Value(
-            name=self.new_ssa_name("%ptr"),
-            type=TileType(
-                dtype=ptr_val.type.dtype,
-                shape=offsets_val.type.shape,
-                memory_space=ptr_val.type.memory_space,
+
+    def _find_reassigned_names(self, body_stmts: list[ast.stmt]) -> list[str]:
+        """Names reassigned inside a block of statements that were already
+        live outside it -- for a for-loop body these are the loop-carried
+        variables (e.g. `acc`); for an if-statement branch, any non-empty
+        result here means a value-merging if (not supported yet, v1).
+        Anything assigned but not already in scope is local to the block
+        and isn't tracked here. A nested `if`/`elif` is skipped, not
+        flattened into this scan -- its own branches get checked
+        independently when visit_If runs on it."""
+        assigned = []
+        for stmt in body_stmts:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if not isinstance(target, ast.Name):
+                        raise NotImplementedError(f"Unsupported assignment target: {ast.dump(target)}")
+                    if target.id not in assigned:
+                        assigned.append(target.id)
+            elif isinstance(stmt, ast.AugAssign):
+                if not isinstance(stmt.target, ast.Name):
+                    raise NotImplementedError(f"Unsupported augassign target: {ast.dump(stmt.target)}")
+                if stmt.target.id not in assigned:
+                    assigned.append(stmt.target.id)
+            elif isinstance(stmt, ast.If):
+                continue
+            else:
+                raise NotImplementedError(
+                    f"Unsupported statement in for-loop/if body for now: {type(stmt).__name__}"
+                )
+        return [name for name in assigned if name in self.symbol_table]
+
+    def _match_dynamic_slice_extent(self, lower_node: ast.Name, upper_node: ast.expr | None) -> int:
+        """A dynamic slice offset (e.g. a loop induction variable like `m`)
+        still needs a compile-time-known extent, so the upper bound must
+        literally be `<lower> + <constexpr width>` (the Triton matmul
+        tutorial's `m : m+BLOCK_SIZE_M` shape) -- this pulls out and
+        evaluates the constexpr side. Anything else raises, same discipline
+        as the rest of this file's deliberately-narrow slicing support."""
+        if upper_node is None or not (isinstance(upper_node, ast.BinOp) and isinstance(upper_node.op, ast.Add)):
+            raise NotImplementedError(
+                "A dynamic slice offset (e.g. a loop induction variable) requires an explicit "
+                f"upper bound of the form `<offset> + <constexpr width>`, got {ast.dump(upper_node) if upper_node else None}"
             )
-        )
-        self.ir_nodes.append(AddPtrOp(result=result_val, ptr=ptr_val, offsets=offsets_val))
-        return result_val
+        left, right = upper_node.left, upper_node.right
+        if isinstance(left, ast.Name) and left.id == lower_node.id:
+            width_node = right
+        elif isinstance(right, ast.Name) and right.id == lower_node.id:
+            width_node = left
+        else:
+            raise NotImplementedError(
+                f"Dynamic slice upper bound must add a constexpr width to the same lower-bound "
+                f"name (got {ast.dump(upper_node)})"
+            )
+        return self._eval_const_int(width_node)
 
     def _match_constexpr_dtype(self, lhs: Value, rhs: Value) -> tuple[Value, Value]:
         """A bare literal (e.g. the `1` in `x + 1`) has no dtype of its own --
@@ -133,6 +175,20 @@ class IRBuilder(ast.NodeVisitor):
                 constant_val=rhs.constant_val,
             )
         return lhs, rhs
+
+    def make_add_ptr(self, ptr_val: Value, offsets_val: Value) -> Value:
+        """Build (and record) an AddPtrOp. The one place that knows
+        what valid pointer arithmetic looks like."""
+        result_val = Value(
+            name=self.new_ssa_name("%ptr"),
+            type=TileType(
+                dtype=ptr_val.type.dtype,
+                shape=offsets_val.type.shape,
+                memory_space=ptr_val.type.memory_space,
+            )
+        )
+        self.ir_nodes.append(AddPtrOp(result=result_val, ptr=ptr_val, offsets=offsets_val))
+        return result_val
 
     def make_binop(self, op_symbol: str, lhs: Value, rhs: Value,
                 name_hint: str = "binop") -> Value:
@@ -162,7 +218,7 @@ class IRBuilder(ast.NodeVisitor):
         result_val = Value(name=self.new_ssa_name("%cmp"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
-    
+
     def make_dot(self, lhs: Value, rhs: Value) -> Value:
         """Build (and record) a DotOp. The one place that knows what a
         valid tile matmul looks like -- 2D only, dtypes must match, inner
@@ -200,7 +256,7 @@ class IRBuilder(ast.NodeVisitor):
         )
         self.ir_nodes.append(MakeRangeOp(result=result_val, start=start, end=end))
         return result_val
-    
+
     def make_reduce(self, source: Value, axis: int, kind: str) -> Value:
         """Build (and record) a ReduceOp with keep-dims semantics."""
         shape = list(source.type.shape)
@@ -223,8 +279,7 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(UnaryOp(result=result_val, operand=operand, kind=kind))
         return result_val
 
-    
-    def make_slice(self, base_val: Value, offsets: list[int], extents: list[int], strides: list[int]) -> Value:
+    def make_slice(self, base_val: Value, offsets: list[int | Value], extents: list[int], strides: list[int]) -> Value:
         """Build (and record) a TileSliceViewOp. The one place that knows
         what a valid slice view looks like."""
         result_val = Value(
@@ -239,12 +294,12 @@ class IRBuilder(ast.NodeVisitor):
         op = TileSliceViewOp(result=result_val, source=base_val, offsets=offsets, slice_shape=list(extents))
         self.ir_nodes.append(op)
         return result_val
-    
+
     def make_store(self, ptr_val: Value, value_val: Value, mask_val: Value | None = None) -> None:
         """Build (and record) a TileStoreOp. The one place that knows
         what a valid store looks like."""
         self.ir_nodes.append(TileStoreOp(ptr=ptr_val, value=value_val, mask=mask_val))
-    
+
     def make_tile_load(self, ptr_val: Value, mask_val: Value | None = None) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
         what a valid tile_load looks like."""
@@ -310,6 +365,16 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(op)
         return op
 
+    # -------------------------------------------------------------------
+    # visit_*: AST dispatch. Each one extracts pieces from the AST node,
+    # manages symbol_table scoping, and delegates to a make_* builder
+    # above for the actual IR construction and validity checks.
+    # -------------------------------------------------------------------
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        for stmt in node.body:
+            self.visit(stmt)
+
     def visit_Assign(self, node: ast.Assign):
         # Handles: target = expr (e.g. A_slice = A_ptr[:16, :16])
         target_name = node.targets[0].id
@@ -327,37 +392,6 @@ class IRBuilder(ast.NodeVisitor):
         op_symbol = self._map_binop(node.op)
         res_val = self.make_binop(op_symbol, lhs_val, rhs_val, name_hint=f"{target_name}_aug")
         self.symbol_table[target_name] = res_val
-
-    def _find_reassigned_names(self, body_stmts: list[ast.stmt]) -> list[str]:
-        """Names reassigned inside a block of statements that were already
-        live outside it -- for a for-loop body these are the loop-carried
-        variables (e.g. `acc`); for an if-statement branch, any non-empty
-        result here means a value-merging if (not supported yet, v1).
-        Anything assigned but not already in scope is local to the block
-        and isn't tracked here. A nested `if`/`elif` is skipped, not
-        flattened into this scan -- its own branches get checked
-        independently when visit_If runs on it."""
-        assigned = []
-        for stmt in body_stmts:
-            if isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if not isinstance(target, ast.Name):
-                        raise NotImplementedError(f"Unsupported assignment target: {ast.dump(target)}")
-                    if target.id not in assigned:
-                        assigned.append(target.id)
-            elif isinstance(stmt, ast.AugAssign):
-                if not isinstance(stmt.target, ast.Name):
-                    raise NotImplementedError(f"Unsupported augassign target: {ast.dump(stmt.target)}")
-                if stmt.target.id not in assigned:
-                    assigned.append(stmt.target.id)
-            elif isinstance(stmt, ast.If):
-                continue
-            else:
-                raise NotImplementedError(
-                    f"Unsupported statement in for-loop/if body for now: {type(stmt).__name__}"
-                )
-        return [name for name in assigned if name in self.symbol_table]
-
 
     def visit_If(self, node: ast.If):
         cond_val = self.visit(node.test)
@@ -443,16 +477,16 @@ class IRBuilder(ast.NodeVisitor):
                 f"Unsupported pointer arithmetic: {op_symbol} between {lhs_val.type} and {rhs_val.type}"
             )
         return self.make_binop(op_symbol, lhs_val, rhs_val)
-    
+
     def visit_Call(self, node: ast.Call):
         # Handles: tl.load(A_slice)
         func_name = f"{node.func.value.id}.{node.func.attr}"
-        
+
         if func_name == "tl.arange":
             start = self._eval_const_int(node.args[0])
             end = self._eval_const_int(node.args[1])
             return self.make_range(start, end)
-        
+
         if func_name == "tl.dot":
             lhs_val = self.visit(node.args[0])
             rhs_val = self.visit(node.args[1])
@@ -466,7 +500,7 @@ class IRBuilder(ast.NodeVisitor):
             arg_val = self.visit(node.args[0])
             mask_val = self._resolve_kwarg(node, "mask")
             return self.make_tile_load(arg_val, mask_val)
-        
+
         if func_name == "tl.max":
             arg_val = self.visit(node.args[0])
             axis_node = self._extract_arg(node, 1, "axis")
@@ -520,18 +554,39 @@ class IRBuilder(ast.NodeVisitor):
         base_val = self.visit(node.value)
         dims = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
 
-        offsets: list[int] = []
+        offsets: list[int | Value] = []
         extents: list[int] = []
         strides: list[int] = []
-        
+
         base_axis = 0
         for dim in dims:
             if isinstance(dim, ast.Constant) and dim.value is None:
                 extents.append(1)
                 strides.append(0)
                 continue #no base_axis advance, no offsets entry
-            
+
             if isinstance(dim, ast.Slice):
+                # A bare Name resolving to a non-constexpr Value (e.g. a for-loop's
+                # induction variable) is a dynamic slice offset -- the position isn't
+                # known until runtime, but the extent still must be (TileType.shape
+                # is compile-time), so this is handled as its own narrow case rather
+                # than threaded through the constant-folding path below.
+                if isinstance(dim.lower, ast.Name) and not self.symbol_table[dim.lower.id].is_constexpr:
+                    if dim.step is not None and self._eval_const_int(dim.step) != 1:
+                        raise NotImplementedError("Stepped slicing is not yet implemented.")
+                    if base_axis >= len(base_val.type.strides):
+                        raise NotImplementedError(
+                            f"Too many indexed dimensions for base of rank {len(base_val.type.strides)}"
+                        )
+                    offset_val = self.symbol_table[dim.lower.id]
+                    extent = self._match_dynamic_slice_extent(dim.lower, dim.upper)
+
+                    offsets.append(offset_val)
+                    extents.append(extent)
+                    strides.append(base_val.type.strides[base_axis])
+                    base_axis += 1
+                    continue
+
                 #resolve start/stop via slice.indices()
                 lower = self._eval_const_int(dim.lower) if dim.lower is not None else None
                 upper = self._eval_const_int(dim.upper) if dim.upper is not None else None
@@ -564,9 +619,6 @@ class IRBuilder(ast.NodeVisitor):
                 f"Only full slice indexing or newaxis is supported per dimension "
                 f"(got {ast.dump(dim)}) -- integer indexing and Ellipsis are not yet implemented."
             )
-            
-
-            
 
         return self.make_slice(base_val, offsets, extents, strides)
 
