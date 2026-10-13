@@ -296,6 +296,20 @@ class IRBuilder(ast.NodeVisitor):
                 )
         return [name for name in assigned if name in self.symbol_table]
 
+    def _build_region(self, stmts: list[ast.stmt]) -> list[IRNode]:
+        """Visits a block of statements (a for-loop body, an if/else branch)
+        against a fresh ir_nodes buffer, so its ops nest inside the region's
+        owning op (ForOp/IfOp) instead of flattening into the surrounding
+        scope, then restores the outer buffer. Doesn't touch symbol_table --
+        callers bind/unbind whatever temporary names the region needs."""
+        outer_ir_nodes = self.ir_nodes
+        self.ir_nodes = []
+        for stmt in stmts:
+            self.visit(stmt)
+        region_nodes = self.ir_nodes
+        self.ir_nodes = outer_ir_nodes
+        return region_nodes
+
     def visit_If(self, node: ast.If):
         cond_val = self.visit(node.test)
         if cond_val.type.dtype != "bool":
@@ -308,19 +322,9 @@ class IRBuilder(ast.NodeVisitor):
                 "-- value-merging across branches needs explicit results, not implemented"
             )
 
-        outer_ir_nodes = self.ir_nodes
+        then_body = self._build_region(node.body)
+        else_body = self._build_region(node.orelse)
 
-        self.ir_nodes = []
-        for stmt in node.body:
-            self.visit(stmt)
-        then_body = self.ir_nodes
-
-        self.ir_nodes = []
-        for stmt in node.orelse:
-            self.visit(stmt)
-        else_body = self.ir_nodes
-
-        self.ir_nodes = outer_ir_nodes
         self.ir_nodes.append(IfOp(condition=cond_val, then_body=then_body, else_body=else_body))
 
     def visit_For(self, node: ast.For):
@@ -353,19 +357,10 @@ class IRBuilder(ast.NodeVisitor):
             type=TileType(dtype="int32", shape=()),
         )
 
-        # Visit the body exactly once, against temporary bindings, into a
-        # fresh ir_nodes buffer -- same stash-and-swap technique MSLVisitor's
-        # visit_For already uses for body_lines.
-        outer_ir_nodes = self.ir_nodes
-        self.ir_nodes = []
+        # Visit the body exactly once, against temporary bindings.
         self.symbol_table[target_name] = induction_var
-
-        for stmt in node.body:
-            self.visit(stmt)
-
+        body_nodes = self._build_region(node.body)
         yielded = [self.symbol_table[name] for name in carried_names]
-        body_nodes = self.ir_nodes
-        self.ir_nodes = outer_ir_nodes
         del self.symbol_table[target_name]
 
         result_values = []
