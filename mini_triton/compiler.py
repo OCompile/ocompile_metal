@@ -5,9 +5,9 @@ from mini_triton.signature import ArgSpec
 from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
-    TileType, Value, IRNode, 
+    TileType, Value, IRNode,
     MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
-    ReduceOp, UnaryOp, DotOp
+    ReduceOp, UnaryOp, DotOp, ForOp, IfOp
 )
 from mini_triton.ir import unify_shapes
 
@@ -231,9 +231,6 @@ class IRBuilder(ast.NodeVisitor):
         what a valid store looks like."""
         self.ir_nodes.append(TileStoreOp(ptr=ptr_val, value=value_val, mask=mask_val))
     
-
-
-
     def make_tile_load(self, ptr_val: Value, mask_val: Value | None = None) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
         what a valid tile_load looks like."""
@@ -260,7 +257,7 @@ class IRBuilder(ast.NodeVisitor):
         if not isinstance(node.value, ast.Name):
             value_ir.name = f"%{target_name}"
         self.symbol_table[target_name] = value_ir
-    
+
     def visit_AugAssign(self, node: ast.AugAssign):
         target_name = node.target.id
         lhs_val = self.symbol_table[target_name]
@@ -268,6 +265,128 @@ class IRBuilder(ast.NodeVisitor):
         op_symbol = self._map_binop(node.op)
         res_val = self.make_binop(op_symbol, lhs_val, rhs_val, name_hint=f"{target_name}_aug")
         self.symbol_table[target_name] = res_val
+
+    def _find_reassigned_names(self, body_stmts: list[ast.stmt]) -> list[str]:
+        """Names reassigned inside a block of statements that were already
+        live outside it -- for a for-loop body these are the loop-carried
+        variables (e.g. `acc`); for an if-statement branch, any non-empty
+        result here means a value-merging if (not supported yet, v1).
+        Anything assigned but not already in scope is local to the block
+        and isn't tracked here. A nested `if`/`elif` is skipped, not
+        flattened into this scan -- its own branches get checked
+        independently when visit_If runs on it."""
+        assigned = []
+        for stmt in body_stmts:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if not isinstance(target, ast.Name):
+                        raise NotImplementedError(f"Unsupported assignment target: {ast.dump(target)}")
+                    if target.id not in assigned:
+                        assigned.append(target.id)
+            elif isinstance(stmt, ast.AugAssign):
+                if not isinstance(stmt.target, ast.Name):
+                    raise NotImplementedError(f"Unsupported augassign target: {ast.dump(stmt.target)}")
+                if stmt.target.id not in assigned:
+                    assigned.append(stmt.target.id)
+            elif isinstance(stmt, ast.If):
+                continue
+            else:
+                raise NotImplementedError(
+                    f"Unsupported statement in for-loop/if body for now: {type(stmt).__name__}"
+                )
+        return [name for name in assigned if name in self.symbol_table]
+
+    def visit_If(self, node: ast.If):
+        cond_val = self.visit(node.test)
+        if cond_val.type.dtype != "bool":
+            raise NotImplementedError(f"if condition must be bool-typed, got {cond_val.type.dtype}")
+
+        reassigned = self._find_reassigned_names(node.body) + self._find_reassigned_names(node.orelse)
+        if reassigned:
+            raise NotImplementedError(
+                f"if-statements that reassign outer-scope names {reassigned} aren't supported yet "
+                "-- value-merging across branches needs explicit results, not implemented"
+            )
+
+        outer_ir_nodes = self.ir_nodes
+
+        self.ir_nodes = []
+        for stmt in node.body:
+            self.visit(stmt)
+        then_body = self.ir_nodes
+
+        self.ir_nodes = []
+        for stmt in node.orelse:
+            self.visit(stmt)
+        else_body = self.ir_nodes
+
+        self.ir_nodes = outer_ir_nodes
+        self.ir_nodes.append(IfOp(condition=cond_val, then_body=then_body, else_body=else_body))
+
+    def visit_For(self, node: ast.For):
+        # Constexpr bounds only: node.iter must literally be range(...).
+        if not (isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range"):
+            raise NotImplementedError("for loops must iterate over range(...) with constant bounds")
+        if not isinstance(node.target, ast.Name):
+            raise NotImplementedError(f"Unsupported for-loop target: {ast.dump(node.target)}")
+
+        range_args = node.iter.args
+        if len(range_args) == 1:
+            start, stop, step = 0, self._eval_const_int(range_args[0]), 1
+        elif len(range_args) == 2:
+            start, stop, step = self._eval_const_int(range_args[0]), self._eval_const_int(range_args[1]), 1
+        elif len(range_args) == 3:
+            start, stop, step = (
+                self._eval_const_int(range_args[0]),
+                self._eval_const_int(range_args[1]),
+                self._eval_const_int(range_args[2]),
+            )
+        else:
+            raise NotImplementedError("range() takes 1 to 3 arguments")
+
+        target_name = node.target.id
+        carried_names = self._find_reassigned_names(node.body)
+        iter_args = [self.symbol_table[name] for name in carried_names]
+
+        induction_var = Value(
+            name=self.new_ssa_name(f"%{target_name}"),
+            type=TileType(dtype="int32", shape=()),
+        )
+
+        # Visit the body exactly once, against temporary bindings, into a
+        # fresh ir_nodes buffer -- same stash-and-swap technique MSLVisitor's
+        # visit_For already uses for body_lines.
+        outer_ir_nodes = self.ir_nodes
+        self.ir_nodes = []
+        self.symbol_table[target_name] = induction_var
+
+        for stmt in node.body:
+            self.visit(stmt)
+
+        yielded = [self.symbol_table[name] for name in carried_names]
+        body_nodes = self.ir_nodes
+        self.ir_nodes = outer_ir_nodes
+        del self.symbol_table[target_name]
+
+        result_values = []
+        for name, yielded_val in zip(carried_names, yielded):
+            result_val = Value(
+                name=self.new_ssa_name(f"%{name}"),
+                type=yielded_val.type,
+            )
+            result_values.append(result_val)
+            self.symbol_table[name] = result_val
+
+        self.ir_nodes.append(ForOp(
+            result_values=result_values,
+            start=start,
+            stop=stop,
+            step=step,
+            induction_var=induction_var,
+            iter_args=iter_args,
+            yielded=yielded,
+            body=body_nodes,
+        ))
 
     def visit_Constant(self, node: ast.Constant) -> Value:
         val = node.value

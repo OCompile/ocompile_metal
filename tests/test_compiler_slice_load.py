@@ -5,7 +5,7 @@ import torch
 
 import mini_triton.language as tl
 from mini_triton.compiler import IRBuilder
-from mini_triton.ir import TileSliceViewOp, TileLoadOp, TileBinOp
+from mini_triton.ir import TileSliceViewOp, TileLoadOp, TileBinOp, ForOp, IfOp
 from mini_triton.signature import get_kernel_param_types, build_tile_signature
 
 
@@ -22,6 +22,21 @@ def vector_add(A_ptr, B_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     a = tl.load(A_slice)
     b = tl.load(B_slice)
     c = a + b
+
+
+def accumulate_loop(acc, BLOCK_K: tl.constexpr):
+    for k in range(0, 4, 1):
+        acc = acc + 1
+        if k > 1:
+            tmp = acc + 100
+        elif k > 0:
+            tmp2 = acc + 10
+
+
+def accumulate_loop_with_local(acc, BLOCK_K: tl.constexpr):
+    for k in range(0, 4, 1):
+        tmp = acc + 1
+        acc = tmp
 
 
 def make_builder(func, runtime_values: tuple, constexpr_values: dict) -> IRBuilder:
@@ -66,6 +81,67 @@ def test_binop_resolves_named_operands():
     assert bin_op.result.type.shape == (16, 16)
 
 
+def test_for_loop_builds_forop_with_correct_iter_args_and_results():
+    builder = make_builder(accumulate_loop, (0,), {"BLOCK_K": 4})
+    nodes = builder.build()
+
+    assert [type(n) for n in nodes] == [ForOp]
+    for_op = nodes[0]
+
+    assert (for_op.start, for_op.stop, for_op.step) == (0, 4, 1)
+    assert for_op.induction_var.type.dtype == "int32"
+
+    # Loop-carried: acc enters as %acc (bound by build_tile_signature),
+    # is consumed+rebound once inside the body, and the ForOp exposes a
+    # fresh SSA value for code after the loop.
+    assert len(for_op.iter_args) == 1
+    assert for_op.iter_args[0].name == "%acc"
+    assert len(for_op.result_values) == 1
+    assert for_op.result_values[0].name != for_op.iter_args[0].name
+
+    # operands/results overrides: induction_var and yielded must not leak
+    # into operands, and results must be exactly result_values.
+    assert for_op.operands == for_op.iter_args
+    assert for_op.results == for_op.result_values
+
+    # Body visited exactly once, against the loop's temporary bindings:
+    # acc = acc + 1, then an if/elif whose branches only touch locals
+    # (tmp/tmp2), so they're not loop-carried and don't add results.
+    assert [type(n) for n in for_op.body] == [TileBinOp, TileBinOp, IfOp]
+    aug_binop, cmp_binop, if_op = for_op.body
+    assert aug_binop.lhs is for_op.iter_args[0]
+    assert for_op.yielded[0] is aug_binop.result
+
+    # The if/elif nests structurally, same as a plain ast.If would: no
+    # special-casing needed for elif, since `node.orelse` is just [ast.If].
+    assert if_op.condition is cmp_binop.result
+    assert if_op.operands == [if_op.condition]
+    assert if_op.results == []  # v1: statement-only, nothing to merge
+
+    assert [type(n) for n in if_op.then_body] == [TileBinOp]  # tmp = acc + 100
+
+    # else_body holds the elif's own condition compare, then its nested IfOp.
+    assert [type(n) for n in if_op.else_body] == [TileBinOp, IfOp]
+    elif_cmp, elif_op = if_op.else_body
+    assert elif_op.condition is elif_cmp.result
+    assert [type(n) for n in elif_op.then_body] == [TileBinOp]  # tmp2 = acc + 10
+    assert elif_op.else_body == []  # no trailing `else`
+
+
+def test_for_loop_excludes_purely_local_names_from_loop_carried():
+    builder = make_builder(accumulate_loop_with_local, (0,), {"BLOCK_K": 4})
+    nodes = builder.build()
+
+    for_op = nodes[0]
+    # Only one loop-carried value (acc) -- tmp stays purely local to the body
+    # and never shows up in iter_args/result_values.
+    assert len(for_op.iter_args) == 1
+    assert len(for_op.result_values) == 1
+    assert for_op.iter_args[0].name == "%acc"
+
+
 if __name__ == "__main__":
     test_slice_then_load_builds_expected_ir()
     test_binop_resolves_named_operands()
+    test_for_loop_builds_forop_with_correct_iter_args_and_results()
+    test_for_loop_excludes_purely_local_names_from_loop_carried()
