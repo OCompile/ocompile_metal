@@ -5,10 +5,11 @@ from mini_triton.signature import ArgSpec
 from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
-    TileType, Value, IRNode,
+    TileType, Value, IRNode, 
     MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
-    ReduceOp, UnaryOp, DotOp, ForOp, IfOp
+    ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp
 )
+
 from mini_triton.ir import unify_shapes
 
 class IRBuilder(ast.NodeVisitor):
@@ -364,6 +365,18 @@ class IRBuilder(ast.NodeVisitor):
         )
         self.ir_nodes.append(op)
         return op
+    
+    def make_zeros(self, shape: tuple[int, ...], dtype: str) -> Value:
+        """Build (and record) a ZerosOp. tl.zeros has no fill-value parameter --
+        it's always all-zero -- so the result's TileType fully describes it;
+        there's nothing else to validate."""
+        result_val = Value(
+            name=self.new_ssa_name("%zeros"),
+            type=TileType(dtype=dtype, shape=shape, memory_space="register"),
+        )
+        self.ir_nodes.append(ZerosOp(result=result_val))
+        return result_val
+
 
     # -------------------------------------------------------------------
     # visit_*: AST dispatch. Each one extracts pieces from the AST node,
@@ -523,7 +536,18 @@ class IRBuilder(ast.NodeVisitor):
                 raise NotImplementedError("tl.sum requires an axis argument.")
             axis = self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "sum")
+        
+        if func_name == "tl.zeros":
+            shape_node = self._extract_arg(node, 0, "shape")
+            dtype_node = self._extract_arg(node, 1, "dtype")
 
+            if isinstance(shape_node, (ast.Tuple, ast.List)):
+                shape = tuple(self._eval_const_int(elt) for elt in shape_node.elts)
+            else:
+                shape = (self._eval_const_int(shape_node),)
+
+            dtype_name = getattr(dtype_node, "attr", getattr(dtype_node, "id", "float32")) if dtype_node is not None else "float32"
+            return self.make_zeros(shape, dtype_name)
 
         raise NotImplementedError(f"Unhandled call: {func_name}")
 

@@ -181,6 +181,13 @@ class ProgramIdOp(IRNode):
     result: Value
     axis: int
 
+@dataclass
+class ZerosOp(IRNode):
+    """
+    A op that carries a information for tl.zeros, 
+    the result field's Value entry provides the shape/dtype fully describing it.
+    """
+    result: Value
 
 @dataclass
 class ForOp(IRNode):
