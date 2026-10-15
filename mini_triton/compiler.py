@@ -107,7 +107,13 @@ class IRBuilder(ast.NodeVisitor):
         Anything assigned but not already in scope is local to the block
         and isn't tracked here. A nested `if`/`elif` is skipped, not
         flattened into this scan -- its own branches get checked
-        independently when visit_If runs on it."""
+        independently when visit_If runs on it (v1 ifs can't reassign
+        outer-scope names at all, so there's nothing for them to leak).
+        A nested `for`, by contrast, legitimately CAN reassign an
+        outer-scope name via its own loop-carried results -- that's the
+        entire mechanism ForOp exists for -- so it's recursed into, not
+        skipped: whatever the inner loop threads outward has to count
+        toward this (outer) loop's own carried names too."""
         assigned = []
         for stmt in body_stmts:
             if isinstance(stmt, ast.Assign):
@@ -123,6 +129,12 @@ class IRBuilder(ast.NodeVisitor):
                     assigned.append(stmt.target.id)
             elif isinstance(stmt, ast.If):
                 continue
+            elif isinstance(stmt, ast.For):
+                for name in self._find_reassigned_names(stmt.body):
+                    if name not in assigned:
+                        assigned.append(name)
+            elif isinstance(stmt, ast.Expr):
+                continue  # a side-effecting call (e.g. tl.store) reassigns nothing
             else:
                 raise NotImplementedError(
                     f"Unsupported statement in for-loop/if body for now: {type(stmt).__name__}"
