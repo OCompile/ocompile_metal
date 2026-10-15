@@ -5,7 +5,7 @@ import torch
 
 import mini_triton.language as tl
 from mini_triton.compiler import IRBuilder
-from mini_triton.ir import TileSliceViewOp, TileLoadOp, TileBinOp, ForOp, IfOp
+from mini_triton.ir import TileSliceViewOp, TileLoadOp, TileBinOp, ForOp, IfOp, ZerosOp, DotOp, TileStoreOp
 from mini_triton.signature import get_kernel_param_types, build_tile_signature
 
 
@@ -42,6 +42,24 @@ def accumulate_loop_with_local(acc, BLOCK_K: tl.constexpr):
 def dynamic_slice_loop(A_ptr, BLOCK_K: tl.constexpr):
     for k in range(0, 64, BLOCK_K):
         a = A_ptr[0:16, k:k + BLOCK_K]
+
+
+def matmul_blocked(
+    A_ptr, B_ptr, C_ptr,
+    M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
+):
+    for m in range(0, M, BLOCK_SIZE_M):
+        for n in range(0, N, BLOCK_SIZE_N):
+            acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            for k in range(0, K, BLOCK_SIZE_K):
+                a_slice = A_ptr[m:m + BLOCK_SIZE_M, k:k + BLOCK_SIZE_K]
+                a_tile = tl.load(a_slice)
+                b_slice = B_ptr[k:k + BLOCK_SIZE_K, n:n + BLOCK_SIZE_N]
+                b_tile = tl.load(b_slice)
+                acc = acc + tl.dot(a_tile, b_tile)
+            c_slice = C_ptr[m:m + BLOCK_SIZE_M, n:n + BLOCK_SIZE_N]
+            tl.store(c_slice, acc)
 
 
 def make_builder(func, runtime_values: tuple, constexpr_values: dict) -> IRBuilder:
@@ -163,9 +181,55 @@ def test_for_loop_slice_resolves_dynamic_offset_with_static_extent():
     assert slice_op.result.type.shape == (16, 16)
 
 
+def test_matmul_blocked_nested_loops_carry_only_acc_through_k():
+    A = torch.randn(4, 8, dtype=torch.float32)
+    B = torch.randn(8, 4, dtype=torch.float32)
+    C = torch.zeros(4, 4, dtype=torch.float32)
+    constexpr_values = {
+        "M": 4, "N": 4, "K": 8,
+        "BLOCK_SIZE_M": 2, "BLOCK_SIZE_N": 2, "BLOCK_SIZE_K": 4,
+    }
+    builder = make_builder(matmul_blocked, (A, B, C), constexpr_values)
+    nodes = builder.build()
+
+    # Triple-nested for (m -> n -> k), each visited exactly once.
+    assert [type(n) for n in nodes] == [ForOp]
+    m_for = nodes[0]
+    assert [type(n) for n in m_for.body] == [ForOp]
+    n_for = m_for.body[0]
+
+    # Neither m nor n carries anything across iterations: acc is created
+    # fresh (via tl.zeros) inside every n-iteration, not threaded through
+    # from a previous one -- so result_values/iter_args are both empty.
+    assert m_for.iter_args == [] and m_for.result_values == []
+    assert n_for.iter_args == [] and n_for.result_values == []
+
+    assert [type(n) for n in n_for.body] == [ZerosOp, ForOp, TileSliceViewOp, TileStoreOp]
+    zeros_op, k_for, c_slice_op, store_op = n_for.body
+
+    # acc is loop-carried only for the k-loop: it enters as the ZerosOp
+    # result and leaves as whatever the body's last TileBinOp produced.
+    assert k_for.iter_args == [zeros_op.result]
+    assert [type(n) for n in k_for.body] == [TileSliceViewOp, TileLoadOp, TileSliceViewOp, TileLoadOp, DotOp, TileBinOp]
+    acc_binop = k_for.body[-1]
+    assert k_for.yielded == [acc_binop.result]
+    assert len(k_for.result_values) == 1
+
+    # The dynamic slice offsets (m, n, k) all resolve to the respective
+    # loop's induction variable, not a constant.
+    a_slice_op, b_slice_op = k_for.body[0], k_for.body[2]
+    assert a_slice_op.offsets == [m_for.induction_var, k_for.induction_var]
+    assert b_slice_op.offsets == [k_for.induction_var, n_for.induction_var]
+    assert c_slice_op.offsets == [m_for.induction_var, n_for.induction_var]
+
+    # The final store writes the k-loop's carried result, not the ZerosOp.
+    assert store_op.value is k_for.result_values[0]
+
+
 if __name__ == "__main__":
     test_slice_then_load_builds_expected_ir()
     test_binop_resolves_named_operands()
     test_for_loop_builds_forop_with_correct_iter_args_and_results()
     test_for_loop_excludes_purely_local_names_from_loop_carried()
     test_for_loop_slice_resolves_dynamic_offset_with_static_extent()
+    test_matmul_blocked_nested_loops_carry_only_acc_through_k()
