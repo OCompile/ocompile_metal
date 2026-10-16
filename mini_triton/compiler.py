@@ -100,6 +100,11 @@ class IRBuilder(ast.NodeVisitor):
                 name_hint: str = "binop") -> Value:
         """Build (and record) a TileBinOp. The one place that knows
         what a valid binary op looks like."""
+        if lhs.type.dtype != rhs.type.dtype:
+            raise NotImplementedError(
+                f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
+                f"— dtype promotion not yet implemented"
+            )
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
         result_type = TileType(dtype=lhs.type.dtype, shape=result_shape, memory_space=lhs.type.memory_space)
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
@@ -107,6 +112,11 @@ class IRBuilder(ast.NodeVisitor):
         return result_val
     
     def make_compare(self, op_symbol: str, lhs: Value, rhs: Value) -> Value:
+        if lhs.type.dtype != rhs.type.dtype:
+            raise NotImplementedError(
+                f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
+                f"— dtype promotion not yet implemented"
+            )
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
         result_type = TileType(dtype="bool", shape=result_shape, memory_space=lhs.type.memory_space)
         result_val = Value(name=self.new_ssa_name("%cmp"), type=result_type)
@@ -196,9 +206,10 @@ class IRBuilder(ast.NodeVisitor):
         # Handles: target = expr (e.g. A_slice = A_ptr[:16, :16])
         target_name = node.targets[0].id
         value_ir = self.visit(node.value)
-        
-        # Give the SSA result a human-friendly name matching Python target
-        value_ir.name = f"%{target_name}"
+
+        # A bare Name returns an existing Value; renaming it would retarget every earlier use.
+        if not isinstance(node.value, ast.Name):
+            value_ir.name = f"%{target_name}"
         self.symbol_table[target_name] = value_ir
     
     def visit_AugAssign(self, node: ast.AugAssign):
@@ -208,6 +219,18 @@ class IRBuilder(ast.NodeVisitor):
         op_symbol = self._map_binop(node.op)
         res_val = self.make_binop(op_symbol, lhs_val, rhs_val, name_hint=f"{target_name}_aug")
         self.symbol_table[target_name] = res_val
+
+    def visit_Constant(self, node: ast.Constant) -> Value:
+        val = node.value
+        if isinstance(val, bool):
+            dtype = "bool"
+        elif isinstance(val, int):
+            dtype = "int32"
+        elif isinstance(val, float):
+            dtype = "float32"
+        else:
+            raise NotImplementedError(f"Unsupported literal: {ast.dump(node)}")
+        return Value(name=str(val), type=TileType(dtype=dtype), is_constexpr=True, constant_val=val)
 
     def visit_Name(self, node: ast.Name) -> Value:
         return self.symbol_table[node.id]
@@ -225,7 +248,6 @@ class IRBuilder(ast.NodeVisitor):
             raise NotImplementedError(
                 f"Unsupported pointer arithmetic: {op_symbol} between {lhs_val.type} and {rhs_val.type}"
             )
-
         return self.make_binop(op_symbol, lhs_val, rhs_val)
     
     def visit_Call(self, node: ast.Call):
@@ -269,11 +291,6 @@ class IRBuilder(ast.NodeVisitor):
             axis = self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "sum")
 
-        
-
-
-
-        
 
         raise NotImplementedError(f"Unhandled call: {func_name}")
 
