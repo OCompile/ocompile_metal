@@ -7,7 +7,7 @@ from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
     TileType, Value, IRNode, 
     MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
-    ReduceOp, UnaryOp
+    ReduceOp, UnaryOp, DotOp
 )
 from mini_triton.ir import unify_shapes
 
@@ -148,6 +148,29 @@ class IRBuilder(ast.NodeVisitor):
         result_val = Value(name=self.new_ssa_name("%cmp"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
+    
+    def make_dot(self, lhs: Value, rhs: Value) -> Value:
+        """Build (and record) a DotOp. The one place that knows what a
+        valid tile matmul looks like -- 2D only, dtypes must match, inner
+        dims must contract. Not unify_shapes: matmul's shape rule is a
+        contraction, not a broadcast."""
+        if lhs.type.dtype != rhs.type.dtype:
+            raise NotImplementedError(
+                f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
+                f"— dtype promotion not yet implemented"
+            )
+        if len(lhs.type.shape) != 2 or len(rhs.type.shape) != 2:
+            raise NotImplementedError("tl.dot currently only supports 2D tiles")
+        M, K = lhs.type.shape
+        K2, N = rhs.type.shape
+        if K != K2:
+            raise NotImplementedError(
+                f"tl.dot shape mismatch: lhs inner dim {K} != rhs inner dim {K2}"
+            )
+        result_type = TileType(dtype=lhs.type.dtype, shape=(M, N), memory_space=lhs.type.memory_space)
+        result_val = Value(name=self.new_ssa_name("%dot"), type=result_type)
+        self.ir_nodes.append(DotOp(result=result_val, lhs=lhs, rhs=rhs))
+        return result_val
 
     def make_program_id(self, axis: int) -> Value:
         """Build (and record) a ProgramIdOp."""
@@ -284,6 +307,11 @@ class IRBuilder(ast.NodeVisitor):
             start = self._eval_const_int(node.args[0])
             end = self._eval_const_int(node.args[1])
             return self.make_range(start, end)
+        
+        if func_name == "tl.dot":
+            lhs_val = self.visit(node.args[0])
+            rhs_val = self.visit(node.args[1])
+            return self.make_dot(lhs_val, rhs_val)
 
         if func_name == "tl.exp":
             arg_val = self.visit(node.args[0])
