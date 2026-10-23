@@ -96,10 +96,35 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(AddPtrOp(result=result_val, ptr=ptr_val, offsets=offsets_val))
         return result_val
 
+    def _match_constexpr_dtype(self, lhs: Value, rhs: Value) -> tuple[Value, Value]:
+        """A bare literal (e.g. the `1` in `x + 1`) has no dtype of its own --
+        visit_Constant just guesses int32/float32 from the Python type. If it's
+        being combined with a real tile of a different dtype, let it adopt that
+        tile's dtype instead of raising. Mismatches between two non-constexpr
+        values are a real promotion question and still raise below."""
+        if lhs.type.dtype == rhs.type.dtype:
+            return lhs, rhs
+        if lhs.is_constexpr and not rhs.is_constexpr:
+            lhs = Value(
+                name=lhs.name,
+                type=TileType(dtype=rhs.type.dtype, shape=lhs.type.shape),
+                is_constexpr=True,
+                constant_val=lhs.constant_val,
+            )
+        elif rhs.is_constexpr and not lhs.is_constexpr:
+            rhs = Value(
+                name=rhs.name,
+                type=TileType(dtype=lhs.type.dtype, shape=rhs.type.shape),
+                is_constexpr=True,
+                constant_val=rhs.constant_val,
+            )
+        return lhs, rhs
+
     def make_binop(self, op_symbol: str, lhs: Value, rhs: Value,
                 name_hint: str = "binop") -> Value:
         """Build (and record) a TileBinOp. The one place that knows
         what a valid binary op looks like."""
+        lhs, rhs = self._match_constexpr_dtype(lhs, rhs)
         if lhs.type.dtype != rhs.type.dtype:
             raise NotImplementedError(
                 f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
@@ -110,8 +135,9 @@ class IRBuilder(ast.NodeVisitor):
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
-    
+
     def make_compare(self, op_symbol: str, lhs: Value, rhs: Value) -> Value:
+        lhs, rhs = self._match_constexpr_dtype(lhs, rhs)
         if lhs.type.dtype != rhs.type.dtype:
             raise NotImplementedError(
                 f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
