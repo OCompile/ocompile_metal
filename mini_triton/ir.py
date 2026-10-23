@@ -181,6 +181,62 @@ class ProgramIdOp(IRNode):
     result: Value
     axis: int
 
+@dataclass
+class ZerosOp(IRNode):
+    """
+    A op that carries a information for tl.zeros, 
+    the result field's Value entry provides the shape/dtype fully describing it.
+    """
+    result: Value
+
+@dataclass
+class ForOp(IRNode):
+    """
+    A constexpr-bounded for-loop, modeled after MLIR's scf.for: iter_args are
+    the loop-carried values on entry, yielded are their values at the end of
+    one body pass (visited exactly once -- the repetition is a codegen-time
+    concern, not an IR-build-time one), and result_values are what code after
+    the loop sees. body is only ever straight-line (no nested control flow, v1).
+    """
+    result_values: List[Value]
+    start: int
+    stop: int
+    step: int
+    induction_var: Value
+    iter_args: List[Value]
+    yielded: List[Value]
+    body: List[IRNode]
+
+    @property
+    def results(self) -> List[Value]:
+        return list(self.result_values)
+
+    @property
+    def operands(self) -> List[Value]:
+        return list(self.iter_args)
+
+
+@dataclass
+class IfOp(IRNode):
+    """
+    A statement-only conditional, modeled after MLIR's scf.if in its
+    side-effecting mode (no value-merging across branches, v1): no name
+    already live outside the if may be reassigned in either branch, so
+    there's nothing to merge back into the outer scope and no results.
+    else_body is empty when there's no `else`/`elif`.
+    """
+    condition: Value
+    then_body: List[IRNode]
+    else_body: List[IRNode]
+
+    @property
+    def results(self) -> List[Value]:
+        return []
+
+    @property
+    def operands(self) -> List[Value]:
+        return [self.condition]
+
 
 # -----------------------------------------------------------------------------
 # 5. Helper functions
