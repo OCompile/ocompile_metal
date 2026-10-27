@@ -2,7 +2,7 @@
 import ast
 from dataclasses import dataclass
 import torch
-from mini_triton.ir import TileType, Value, IRNode, AddPtrOp, TileSliceViewOp, TileStoreOp, ForOp, IfOp
+from mini_triton.ir import TileType, Value, IRNode, AddPtrOp, TileSliceViewOp, TileStoreOp, walk_ops
 
 DTYPE_MAP = {
     torch.float32: "float",
@@ -202,18 +202,6 @@ def build_tile_signature(
     return values
 
 
-def _iter_all_ops(ir_nodes: list[IRNode]):
-    """Flattens ir_nodes depth-first, descending into ForOp/IfOp bodies --
-    a TileStoreOp can live inside a loop or branch, not just top-level."""
-    for node in ir_nodes:
-        yield node
-        if isinstance(node, ForOp):
-            yield from _iter_all_ops(node.body)
-        elif isinstance(node, IfOp):
-            yield from _iter_all_ops(node.then_body)
-            yield from _iter_all_ops(node.else_body)
-
-
 def mark_writable_pointers(arg_specs: list[ArgSpec], ir_nodes: list[IRNode]) -> None:
     """Determines pointer writability from the IR instead of guessing from
     the argument name: any TileStoreOp.ptr is traced back through its
@@ -225,7 +213,7 @@ def mark_writable_pointers(arg_specs: list[ArgSpec], ir_nodes: list[IRNode]) -> 
     """
     producers: dict[int, IRNode] = {}
     store_ptrs: list[Value] = []
-    for node in _iter_all_ops(ir_nodes):
+    for node in walk_ops(ir_nodes):
         for result in node.results:
             producers[id(result)] = node
         if isinstance(node, TileStoreOp):
