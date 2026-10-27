@@ -985,7 +985,14 @@ def generate_objc_harness(
 ) -> str:
     cpp_signature_args = []
     binding_statements = []
-    block_size = constexpr_values.get("BLOCK_SIZE", 1024)
+    if "BLOCK_SIZE" in constexpr_values:
+        block_size = constexpr_values["BLOCK_SIZE"]
+    elif "BLOCK_SIZE_M" in constexpr_values and "BLOCK_SIZE_N" in constexpr_values:
+        # Blocked-tile kernels (M4 flatten): one thread per output element
+        # within the tile, not a single flat BLOCK_SIZE.
+        block_size = constexpr_values["BLOCK_SIZE_M"] * constexpr_values["BLOCK_SIZE_N"]
+    else:
+        block_size = 1024
 
     for spec in arg_specs:
         if spec.kind == "pointer":
