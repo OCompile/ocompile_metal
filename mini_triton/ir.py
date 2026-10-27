@@ -242,6 +242,20 @@ class IfOp(IRNode):
 # 5. Helper functions
 # -----------------------------------------------------------------------------
 
+def walk_ops(ir_nodes: List["IRNode"]):
+    """Flattens ir_nodes depth-first, descending into ForOp/IfOp bodies --
+    a given op (e.g. TileStoreOp) can live inside a loop or branch, not
+    just at the top level, so any pass that needs to see every op in a
+    kernel (not just its outermost statements) should walk through this."""
+    for node in ir_nodes:
+        yield node
+        if isinstance(node, ForOp):
+            yield from walk_ops(node.body)
+        elif isinstance(node, IfOp):
+            yield from walk_ops(node.then_body)
+            yield from walk_ops(node.else_body)
+
+
 def unify_shapes(shape_a: tuple[int, ...], shape_b: tuple[int, ...]) -> tuple[int, ...]:
     rank = max(len(shape_a), len(shape_b))
     padded_a = (1,) * (rank - len(shape_a)) + shape_a

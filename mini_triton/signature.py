@@ -2,7 +2,7 @@
 import ast
 from dataclasses import dataclass
 import torch
-from mini_triton.ir import TileType, Value 
+from mini_triton.ir import TileType, Value, IRNode, AddPtrOp, TileSliceViewOp, TileStoreOp, walk_ops
 
 DTYPE_MAP = {
     torch.float32: "float",
@@ -28,6 +28,7 @@ class ArgSpec:
     kind: str          # "pointer" | "scalar_int" | "scalar_float" | "scalar_bool"
     dtype: torch.dtype
     index: int         # Buffer slot in MSL: [[ buffer(index) ]]
+    writable: bool = False  # Set by mark_writable_pointers() once the IR exists.
 
     @property
     def msl_type(self) -> str:
@@ -37,14 +38,17 @@ class ArgSpec:
     def msl_decl(self) -> str:
         """Emits the full MSL variable declaration for this parameter."""
         base = self.msl_type
-        
+
         if self.kind == "pointer":
-            # Check if parameter name implies output (or default to mutable device pointer)
-            # Alternatively, treat all pointer arguments as `device <type>*` or `device const <type>*`
-            if "out" in self.name:
+            # `writable` is set by mark_writable_pointers() by tracing the IR's
+            # TileStoreOps back to their root argument -- the real signal for
+            # writability. The "out" in name check is a temporary fallback for
+            # callers (jit.py) that don't build IR and so never call that pass;
+            # it only ever adds writability back, never removes what tracing found.
+            if self.writable or "out" in self.name:
                 return f"device {base}*"
             return f"device const {base}*"
-            
+
         elif self.kind == "scalar_int":
             return f"device const int&"
         elif self.kind == "scalar_float":
@@ -196,3 +200,43 @@ def build_tile_signature(
         )
 
     return values
+
+
+def mark_writable_pointers(arg_specs: list[ArgSpec], ir_nodes: list[IRNode]) -> None:
+    """Determines pointer writability from the IR instead of guessing from
+    the argument name: any TileStoreOp.ptr is traced back through its
+    AddPtrOp/TileSliceViewOp chain to the original argument Value it derives
+    from, and that argument's ArgSpec is marked writable. Mutates arg_specs
+    in place, since ArgSpecs are built before the IR exists (see
+    build_signature) -- this is the pass that threads IR information
+    backward into them once it's available.
+    """
+    producers: dict[int, IRNode] = {}
+    store_ptrs: list[Value] = []
+    for node in walk_ops(ir_nodes):
+        for result in node.results:
+            producers[id(result)] = node
+        if isinstance(node, TileStoreOp):
+            store_ptrs.append(node.ptr)
+
+    arg_specs_by_name = {spec.name: spec for spec in arg_specs}
+
+    for ptr in store_ptrs:
+        val = ptr
+        while id(val) in producers:
+            producer = producers[id(val)]
+            if isinstance(producer, AddPtrOp):
+                val = producer.ptr
+            elif isinstance(producer, TileSliceViewOp):
+                val = producer.source
+            else:
+                raise NotImplementedError(
+                    f"mark_writable_pointers doesn't know how to trace through "
+                    f"{type(producer).__name__} -- only AddPtrOp and TileSliceViewOp "
+                    "produce derived pointer Values today."
+                )
+
+        root_name = val.name.lstrip("%")
+        spec = arg_specs_by_name.get(root_name)
+        if spec is not None:
+            spec.writable = True
