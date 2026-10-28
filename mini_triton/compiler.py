@@ -198,6 +198,7 @@ class IRBuilder(ast.NodeVisitor):
                 dtype=ptr_val.type.dtype,
                 shape=offsets_val.type.shape,
                 memory_space=ptr_val.type.memory_space,
+                tile_kind=offsets_val.type.tile_kind,  # inherit from offsets, not ptr
             )
         )
         self.ir_nodes.append(AddPtrOp(result=result_val, ptr=ptr_val, offsets=offsets_val))
@@ -213,8 +214,16 @@ class IRBuilder(ast.NodeVisitor):
                 f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
                 f"— dtype promotion not yet implemented"
             )
+        if lhs.type.tile_kind != rhs.type.tile_kind:
+            raise NotImplementedError(
+                f"tile_kind mismatch: {lhs.type.tile_kind} vs {rhs.type.tile_kind} "
+                f"— combining a flattened scalar with a materialized local array isn't supported"
+            )
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
-        result_type = TileType(dtype=lhs.type.dtype, shape=result_shape, memory_space=lhs.type.memory_space)
+        result_type = TileType(
+            dtype=lhs.type.dtype, shape=result_shape,
+            memory_space=lhs.type.memory_space, tile_kind=lhs.type.tile_kind,
+        )
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
@@ -226,8 +235,16 @@ class IRBuilder(ast.NodeVisitor):
                 f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
                 f"— dtype promotion not yet implemented"
             )
+        if lhs.type.tile_kind != rhs.type.tile_kind:
+            raise NotImplementedError(
+                f"tile_kind mismatch: {lhs.type.tile_kind} vs {rhs.type.tile_kind} "
+                f"— combining a flattened scalar with a materialized local array isn't supported"
+            )
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
-        result_type = TileType(dtype="bool", shape=result_shape, memory_space=lhs.type.memory_space)
+        result_type = TileType(
+            dtype="bool", shape=result_shape,
+            memory_space=lhs.type.memory_space, tile_kind=lhs.type.tile_kind,
+        )
         result_val = Value(name=self.new_ssa_name("%cmp"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
@@ -250,7 +267,10 @@ class IRBuilder(ast.NodeVisitor):
             raise NotImplementedError(
                 f"tl.dot shape mismatch: lhs inner dim {K} != rhs inner dim {K2}"
             )
-        result_type = TileType(dtype=lhs.type.dtype, shape=(M, N), memory_space=lhs.type.memory_space)
+        result_type = TileType(
+            dtype=lhs.type.dtype, shape=(M, N), memory_space=lhs.type.memory_space,
+            tile_kind="scalar",  # terminates: a_tile/b_tile are "array", the dot product is one scalar per thread
+        )
         result_val = Value(name=self.new_ssa_name("%dot"), type=result_type)
         self.ir_nodes.append(DotOp(result=result_val, lhs=lhs, rhs=rhs))
         return result_val
@@ -276,7 +296,10 @@ class IRBuilder(ast.NodeVisitor):
         shape[axis] = 1
         result_val = Value(
             name=self.new_ssa_name(f"%{kind}"),
-            type=TileType(dtype=source.type.dtype, shape=tuple(shape), memory_space=source.type.memory_space),
+            type=TileType(
+                dtype=source.type.dtype, shape=tuple(shape), memory_space=source.type.memory_space,
+                tile_kind="scalar",  # terminates, same reasoning as DotOp
+            ),
         )
         self.ir_nodes.append(ReduceOp(result=result_val, source=source, axis=axis, kind=kind))
         return result_val
@@ -287,7 +310,10 @@ class IRBuilder(ast.NodeVisitor):
             raise NotImplementedError(f"tl.{kind} requires a float operand, got {operand.type.dtype}")
         result_val = Value(
             name=self.new_ssa_name(f"%{kind}"),
-            type=TileType(dtype=operand.type.dtype, shape=operand.type.shape, memory_space=operand.type.memory_space),
+            type=TileType(
+                dtype=operand.type.dtype, shape=operand.type.shape, memory_space=operand.type.memory_space,
+                tile_kind=operand.type.tile_kind,  # elementwise: inherit, like TileBinOp
+            ),
         )
         self.ir_nodes.append(UnaryOp(result=result_val, operand=operand, kind=kind))
         return result_val
@@ -302,6 +328,7 @@ class IRBuilder(ast.NodeVisitor):
                 shape=tuple(extents),
                 strides=tuple(strides),
                 memory_space=base_val.type.memory_space,
+                tile_kind="array",  # originates: a device sub-tile meant to be materialized in full
             ),
         )
         op = TileSliceViewOp(result=result_val, source=base_val, offsets=offsets, slice_shape=list(extents))
@@ -323,6 +350,7 @@ class IRBuilder(ast.NodeVisitor):
                 shape=ptr_val.type.shape,
                 memory_space="register",
                 layout=ptr_val.type.layout,
+                tile_kind=ptr_val.type.tile_kind,  # inherit from the pointer being loaded
             )
         )
         op = TileLoadOp(result=result_val, ptr=ptr_val, mask=mask_val)
