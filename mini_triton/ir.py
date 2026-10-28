@@ -167,7 +167,7 @@ class TileLoadOp(IRNode):
     result: Value         # Loaded tensor SSA value
     ptr: Value            # Source pointer SSA value
     mask: Optional[Value] = None
-    other: Optional[float] = None  # Value for masked-out lanes
+    other: Optional[Value] = None  # Fill value for masked-out lanes
 
 @dataclass
 class TileBinOp(IRNode):
