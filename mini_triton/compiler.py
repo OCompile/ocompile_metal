@@ -340,7 +340,7 @@ class IRBuilder(ast.NodeVisitor):
         what a valid store looks like."""
         self.ir_nodes.append(TileStoreOp(ptr=ptr_val, value=value_val, mask=mask_val))
 
-    def make_tile_load(self, ptr_val: Value, mask_val: Value | None = None) -> Value:
+    def make_tile_load(self, ptr_val: Value, mask_val: Value | None = None, other_val: Value | None = None) -> Value:
         """Build (and record) a TileLoadOp. The one place that knows
         what a valid tile_load looks like."""
         result_val = Value(
@@ -353,7 +353,7 @@ class IRBuilder(ast.NodeVisitor):
                 tile_kind=ptr_val.type.tile_kind,  # inherit from the pointer being loaded
             )
         )
-        op = TileLoadOp(result=result_val, ptr=ptr_val, mask=mask_val)
+        op = TileLoadOp(result=result_val, ptr=ptr_val, mask=mask_val, other=other_val)
         self.ir_nodes.append(op)
         return result_val
 
@@ -552,7 +552,8 @@ class IRBuilder(ast.NodeVisitor):
         if func_name == "tl.load":
             arg_val = self.visit(node.args[0])
             mask_val = self._resolve_kwarg(node, "mask")
-            return self.make_tile_load(arg_val, mask_val)
+            other_val = self._resolve_kwarg(node, "other")
+            return self.make_tile_load(arg_val, mask_val, other_val)
 
         if func_name == "tl.max":
             arg_val = self.visit(node.args[0])
