@@ -2,7 +2,7 @@
 import ast
 from dataclasses import dataclass
 import torch
-from mini_triton.ir import TileType, Value, IRNode, AddPtrOp, TileSliceViewOp, TileStoreOp, walk_ops
+from mini_triton.ir import TileType, Value, IRNode, TileStoreOp, walk_ops, build_producer_map, trace_to_root
 
 DTYPE_MAP = {
     torch.float32: "float",
@@ -211,32 +211,12 @@ def mark_writable_pointers(arg_specs: list[ArgSpec], ir_nodes: list[IRNode]) -> 
     build_signature) -- this is the pass that threads IR information
     backward into them once it's available.
     """
-    producers: dict[int, IRNode] = {}
-    store_ptrs: list[Value] = []
-    for node in walk_ops(ir_nodes):
-        for result in node.results:
-            producers[id(result)] = node
-        if isinstance(node, TileStoreOp):
-            store_ptrs.append(node.ptr)
-
+    producers = build_producer_map(ir_nodes)
+    store_ptrs = [node.ptr for node in walk_ops(ir_nodes) if isinstance(node, TileStoreOp)]
     arg_specs_by_name = {spec.name: spec for spec in arg_specs}
 
     for ptr in store_ptrs:
-        val = ptr
-        while id(val) in producers:
-            producer = producers[id(val)]
-            if isinstance(producer, AddPtrOp):
-                val = producer.ptr
-            elif isinstance(producer, TileSliceViewOp):
-                val = producer.source
-            else:
-                raise NotImplementedError(
-                    f"mark_writable_pointers doesn't know how to trace through "
-                    f"{type(producer).__name__} -- only AddPtrOp and TileSliceViewOp "
-                    "produce derived pointer Values today."
-                )
-
-        root_name = val.name.lstrip("%")
+        root_name = trace_to_root(ptr, producers).name.lstrip("%")
         spec = arg_specs_by_name.get(root_name)
         if spec is not None:
             spec.writable = True

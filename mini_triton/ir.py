@@ -256,6 +256,42 @@ def walk_ops(ir_nodes: List["IRNode"]):
             yield from walk_ops(node.else_body)
 
 
+def build_producer_map(ir_nodes: List["IRNode"]) -> dict:
+    """Maps id(value) -> the IRNode that produced it, for every Value
+    produced anywhere in ir_nodes (including nested ForOp/IfOp bodies).
+    A Value absent from this map wasn't produced by any op in the IR --
+    that's the signal a backward walk (see trace_to_root) uses to know
+    it has reached an original argument."""
+    producers: dict = {}
+    for node in walk_ops(ir_nodes):
+        for result in node.results:
+            producers[id(result)] = node
+    return producers
+
+
+def trace_to_root(value: "Value", producers: dict) -> "Value":
+    """Walks a derived pointer Value (e.g. a TileStoreOp.ptr) backward
+    through its AddPtrOp/TileSliceViewOp chain until it reaches a Value
+    with no producer in `producers` -- an original argument. Those are
+    the only two ops that produce a derived pointer Value today; anything
+    else landing here means a new one was added without teaching this
+    walk how to step through it."""
+    val = value
+    while id(val) in producers:
+        producer = producers[id(val)]
+        if isinstance(producer, AddPtrOp):
+            val = producer.ptr
+        elif isinstance(producer, TileSliceViewOp):
+            val = producer.source
+        else:
+            raise NotImplementedError(
+                f"trace_to_root doesn't know how to trace through "
+                f"{type(producer).__name__} -- only AddPtrOp and TileSliceViewOp "
+                "produce derived pointer Values today."
+            )
+    return val
+
+
 def unify_shapes(shape_a: tuple[int, ...], shape_b: tuple[int, ...]) -> tuple[int, ...]:
     rank = max(len(shape_a), len(shape_b))
     padded_a = (1,) * (rank - len(shape_a)) + shape_a
