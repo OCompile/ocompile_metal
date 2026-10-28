@@ -14,6 +14,7 @@ from typing import List, Optional, Tuple, Any, Union, Literal
 # -----------------------------------------------------------------------------
 
 SUPPORTED_DTYPES = frozenset({"float32", "float16", "int32", "int64", "int8", "bool"})
+TILE_KINDS = frozenset({"scalar", "array"})
 
 @dataclass(frozen=True)
 class TileType:
@@ -23,10 +24,21 @@ class TileType:
     offset: Union[int, "Value"] = 0
     memory_space: str = "register"
     layout: str = "row_major"
+    tile_kind: str = "scalar"  # "scalar" (one thread owns one element of this
+                                # tile, under the flatten mapping) | "array"
+                                # (one thread materializes the whole tile).
+                                # Shape alone can't tell these apart -- e.g.
+                                # ZerosOp's accumulator and TileSliceViewOp's
+                                # device sub-view can share an identical shape
+                                # while meaning opposite things -- so it's
+                                # tracked explicitly, originated/inherited by
+                                # the make_* builders in compiler.py.
 
     def __post_init__(self):
         if self.dtype not in SUPPORTED_DTYPES:
             raise ValueError(f"Unsupported dtype: {self.dtype!r}")
+        if self.tile_kind not in TILE_KINDS:
+            raise ValueError(f"Unsupported tile_kind: {self.tile_kind!r}")
         if self.shape and not self.strides:
             # contiguous row-major default, mirrors numpy/torch
             computed = []
