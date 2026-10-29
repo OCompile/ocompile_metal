@@ -111,7 +111,7 @@ def test_for_loop_builds_forop_with_correct_iter_args_and_results():
     assert [type(n) for n in nodes] == [ForOp]
     for_op = nodes[0]
 
-    assert (for_op.start, for_op.stop, for_op.step) == (0, 4, 1)
+    assert (for_op.start.constant_val, for_op.stop.constant_val, for_op.step.constant_val) == (0, 4, 1)
     assert for_op.induction_var.type.dtype == "int32"
 
     # Loop-carried: acc enters as %acc (bound by build_tile_signature),
