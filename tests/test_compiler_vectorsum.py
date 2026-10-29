@@ -11,7 +11,7 @@ def vector_sum_kernel(
     BLOCK_N: tl.constexpr,
 ):
     # Allocate a persistent accumulator register initialized to 0.0
-    acc = tl.zeros((1,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
     # Range of offsets for the loop tile
     offs_n = tl.arange(0, BLOCK_N)
