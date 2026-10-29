@@ -370,9 +370,9 @@ class IRBuilder(ast.NodeVisitor):
 
     def make_for_op(
         self,
-        start: int,
-        stop: int,
-        step: int,
+        start: Value,
+        stop: Value,
+        step: Value,
         induction_var: Value,
         iter_args: list[Value],
         yielded: list[Value],
@@ -462,22 +462,28 @@ class IRBuilder(ast.NodeVisitor):
         self.make_if_op(cond_val, then_body, else_body)
 
     def visit_For(self, node: ast.For):
-        # Constexpr bounds only: node.iter must literally be range(...).
+        # node.iter must literally be range(...) -- but its bounds can now be
+        # any expression, constexpr or a genuine runtime Value (e.g. a kernel's
+        # own n_elements parameter), mirroring MLIR's scf.for taking its
+        # bounds as plain SSA Values rather than requiring compile-time ints.
         if not (isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range"):
-            raise NotImplementedError("for loops must iterate over range(...) with constant bounds")
+            raise NotImplementedError("for loops must iterate over range(...)")
         if not isinstance(node.target, ast.Name):
             raise NotImplementedError(f"Unsupported for-loop target: {ast.dump(node.target)}")
 
+        def const(n: int) -> Value:
+            return Value(name=str(n), type=TileType(dtype="int32"), is_constexpr=True, constant_val=n)
+
         range_args = node.iter.args
         if len(range_args) == 1:
-            start, stop, step = 0, self._eval_const_int(range_args[0]), 1
+            start, stop, step = const(0), self.visit(range_args[0]), const(1)
         elif len(range_args) == 2:
-            start, stop, step = self._eval_const_int(range_args[0]), self._eval_const_int(range_args[1]), 1
+            start, stop, step = self.visit(range_args[0]), self.visit(range_args[1]), const(1)
         elif len(range_args) == 3:
             start, stop, step = (
-                self._eval_const_int(range_args[0]),
-                self._eval_const_int(range_args[1]),
-                self._eval_const_int(range_args[2]),
+                self.visit(range_args[0]),
+                self.visit(range_args[1]),
+                self.visit(range_args[2]),
             )
         else:
             raise NotImplementedError("range() takes 1 to 3 arguments")

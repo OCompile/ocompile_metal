@@ -211,9 +211,9 @@ class ForOp(IRNode):
     the loop sees. body is only ever straight-line (no nested control flow, v1).
     """
     result_values: List[Value]
-    start: int
-    stop: int
-    step: int
+    start: Value
+    stop: Value
+    step: Value
     induction_var: Value
     iter_args: List[Value]
     yielded: List[Value]
