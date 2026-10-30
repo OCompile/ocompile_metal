@@ -1012,6 +1012,30 @@ def generate_msl(
     return msl_code
 
 
+def infer_threads_per_threadgroup(constexpr_values: dict[str, int | str | bool]) -> int:
+    """How many threads a kernel's threadgroup actually needs, inferred from
+    its constexpr naming convention. Shared by generate_objc_harness (sets
+    the real dispatched thread count) and any lowering that needs the same
+    number for a cross-thread reduction (e.g. num_simd_groups) -- one place
+    to recognize a convention, instead of two copies silently guessing
+    differently. Raises rather than defaulting to a guess for an
+    unrecognized kernel: a wrong dispatched thread count is wasted work at
+    best and a correctness bug at worst, so an unrecognized naming
+    convention needs to be taught here explicitly, not silently assumed."""
+    if "BLOCK_SIZE" in constexpr_values:
+        return constexpr_values["BLOCK_SIZE"]
+    if "BLOCK_SIZE_M" in constexpr_values and "BLOCK_SIZE_N" in constexpr_values:
+        # Blocked-tile kernels (M4 flatten): one thread per output element
+        # within the tile, not a single flat BLOCK_SIZE.
+        return constexpr_values["BLOCK_SIZE_M"] * constexpr_values["BLOCK_SIZE_N"]
+    if "BLOCK_N" in constexpr_values:
+        return constexpr_values["BLOCK_N"]
+    raise NotImplementedError(
+        f"infer_threads_per_threadgroup doesn't recognize a block-size constexpr "
+        f"in {sorted(constexpr_values)} -- teach it this kernel's naming convention."
+    )
+
+
 def generate_objc_harness(
     msl_code: str,
     arg_specs: list[ArgSpec],
@@ -1020,14 +1044,7 @@ def generate_objc_harness(
 ) -> str:
     cpp_signature_args = []
     binding_statements = []
-    if "BLOCK_SIZE" in constexpr_values:
-        block_size = constexpr_values["BLOCK_SIZE"]
-    elif "BLOCK_SIZE_M" in constexpr_values and "BLOCK_SIZE_N" in constexpr_values:
-        # Blocked-tile kernels (M4 flatten): one thread per output element
-        # within the tile, not a single flat BLOCK_SIZE.
-        block_size = constexpr_values["BLOCK_SIZE_M"] * constexpr_values["BLOCK_SIZE_N"]
-    else:
-        block_size = 1024
+    block_size = infer_threads_per_threadgroup(constexpr_values)
 
     for spec in arg_specs:
         if spec.kind == "pointer":
