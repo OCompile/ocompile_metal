@@ -1,0 +1,149 @@
+# mini_triton/msl_lowering.py
+"""
+General IR -> MSL lowering, generalized out of sandbox/spike_matmul_blocked.py's
+MatmulLowering. Ports one op (and one kernel from the coverage target --
+vector_add, scale_kernel, reduce_kernel, vector_sum_kernel, matmul_blocked,
+in that order) at a time, each verified on real Metal hardware before the
+next is added. Deliberately starts with no visit_* methods and none of
+MatmulLowering's thread-position-decoding machinery (store_target_id,
+flatten_index) -- that's tangled up with a known ZerosOp conflation bug
+(see memory/project notes) and needs its own fix before it belongs here,
+not a straight port.
+"""
+from mini_triton.ir import (
+    Value, ProgramIdOp, MakeRangeOp, AddPtrOp, TileBinOp, TileLoadOp, TileStoreOp,
+)
+from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
+from mini_triton.signature import ArgSpec
+
+AXIS_SUFFIX = {0: "x", 1: "y", 2: "z"}
+
+
+class MSLLowering:
+    def __init__(self, arg_names: list[str], constexpr_values: dict | None = None):
+        self.env: dict[str, str] = {f"%{n}": n for n in arg_names}
+        self.lines: list[str] = []
+        self.declared: set[str] = set()
+        self.constexpr_values = constexpr_values or {}
+        self.uses_reduction = False
+
+    def define(self, v: Value) -> str:
+        """Registers v's MSL variable name (the first time it's produced)
+        and returns it, so later lookup() calls for the same Value resolve
+        to the same name."""
+        name = v.name.lstrip("%")
+        self.env[v.name] = name
+        return name
+
+    def lookup(self, v: Value) -> str:
+        """Resolves a Value already defined elsewhere to its MSL name --
+        a constexpr renders as a literal, anything else as its variable name."""
+        if v.is_constexpr:
+            return "true" if isinstance(v.constant_val, bool) else str(v.constant_val)
+        return self.env.get(v.name, v.name.lstrip("%"))
+
+    def assign(self, dst: str, dtype: str, expr: str):
+        """Declares dst on first use, reassigns on every later one -- needed
+        so a ForOp's loop-carried variable gets mutated in place inside the
+        loop body instead of being shadowed by a redeclaration each pass."""
+        if dst in self.declared:
+            self.lines.append(f"{dst} = {expr};")
+        else:
+            self.declared.add(dst)
+            self.lines.append(f"{dtype} {dst} = {expr};")
+
+    def visit(self, nodes: list) -> str:
+        for node in nodes:
+            handler = getattr(self, f"visit_{type(node).__name__}", None)
+            if handler is None:
+                raise NotImplementedError(f"MSLLowering has no lowering for {type(node).__name__}")
+            handler(node)
+        return "\n    ".join(self.lines)
+
+    # -------------------------------------------------------------------
+    # visit_*: ported one op/one coverage-target kernel at a time -- see
+    # this module's docstring. vector_add needs exactly these six.
+    # -------------------------------------------------------------------
+
+    def visit_ProgramIdOp(self, op: ProgramIdOp):
+        dst = self.define(op.result)
+        axis = AXIS_SUFFIX[op.axis]
+        self.lines.append(f"int {dst} = threadgroup_position_in_grid.{axis};")
+
+    def visit_MakeRangeOp(self, op: MakeRangeOp):
+        dst = self.define(op.result)
+        self.lines.append(f"int {dst} = thread_index_in_threadgroup + ({op.start});")
+
+    def visit_AddPtrOp(self, op: AddPtrOp):
+        dst = self.define(op.result)
+        base = self.lookup(op.ptr)
+        off = self.lookup(op.offsets)
+        # `auto` inherits the exact pointer type -- including const-ness --
+        # from the base expression, so this stays correct through any number
+        # of AddPtrOp hops without tracking mutability as separate metadata.
+        self.lines.append(f"auto {dst} = {base} + ({off});")
+
+    def visit_TileBinOp(self, op: TileBinOp):
+        dst = self.define(op.result)
+        lhs = self.lookup(op.lhs)
+        rhs = self.lookup(op.rhs)
+        dtype = op.result.type.msl_dtype
+        self.assign(dst, dtype, f"({lhs} {op.op} {rhs})")
+
+    def visit_TileLoadOp(self, op: TileLoadOp):
+        dst = self.define(op.result)
+        ptr = self.lookup(op.ptr)
+        dtype = op.result.type.msl_dtype
+        if op.result.type.tile_kind == "scalar":
+            if op.mask is None:
+                self.assign(dst, dtype, f"*({ptr})")
+            else:
+                mask_expr = self.lookup(op.mask)
+                other_expr = self.lookup(op.other) if op.other is not None else "0.0f"
+                self.assign(dst, dtype, f"({mask_expr} ? (*({ptr})) : {other_expr})")
+            return
+        raise NotImplementedError(
+            "array-shaped TileLoadOp isn't ported yet -- not needed until matmul_blocked"
+        )
+
+    def visit_TileStoreOp(self, op: TileStoreOp):
+        ptr = self.lookup(op.ptr)
+        val = self.lookup(op.value)
+        store_stmt = f"*({ptr}) = {val};"
+        if op.mask is not None:
+            mask_expr = self.lookup(op.mask)
+            store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
+        if self.uses_reduction:
+            self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
+        else:
+            self.lines.append(store_stmt)
+
+
+def generate_msl(
+    ir_nodes: list,
+    arg_specs: list[ArgSpec],
+    constexpr_values: dict,
+    kernel_name: str,
+) -> str:
+    visitor = MSLLowering([spec.name for spec in arg_specs], constexpr_values)
+    body = visitor.visit(ir_nodes)
+
+    args = [f"{spec.msl_decl} {spec.name} [[buffer({spec.index})]]" for spec in arg_specs]
+    args.append("uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]")
+    args.append("uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]")
+    if visitor.uses_reduction:
+        args.append("uint simd_lane [[thread_index_in_simdgroup]]")
+        args.append("uint simd_group [[simdgroup_index_in_threadgroup]]")
+    sig = ",\n        ".join(args)
+
+    header = MSL_REDUCTION_HEADER if visitor.uses_reduction else MSL_BASE_HEADER
+    shared_decl = "    threadgroup float shared_sums[32];\n" if visitor.uses_reduction else ""
+
+    return f"""{header}
+
+    kernel void {kernel_name}(
+        {sig}
+    ) {{
+    {shared_decl}{body}
+    }}
+    """
