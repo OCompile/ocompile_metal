@@ -10,8 +10,9 @@ flatten_index) -- that's tangled up with a known ZerosOp conflation bug
 (see memory/project notes) and needs its own fix before it belongs here,
 not a straight port.
 """
+from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
-    Value, ProgramIdOp, MakeRangeOp, AddPtrOp, TileBinOp, TileLoadOp, TileStoreOp,
+    Value, ProgramIdOp, MakeRangeOp, AddPtrOp, TileBinOp, TileLoadOp, TileStoreOp, ReduceOp,
 )
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.signature import ArgSpec
@@ -104,6 +105,20 @@ class MSLLowering:
             return
         raise NotImplementedError(
             "array-shaped TileLoadOp isn't ported yet -- not needed until matmul_blocked"
+        )
+
+    def visit_ReduceOp(self, op: ReduceOp):
+        dst = self.define(op.result)
+        val = self.lookup(op.source)
+
+        self.uses_reduction = True
+        fn = {"sum": "mt_block_sum", "max": "mt_block_max"}[op.kind]
+        block_size = infer_threads_per_threadgroup(self.constexpr_values)
+        num_simd_groups = (block_size + 31) // 32
+
+        self.assign(
+            dst, "float",
+            f"{fn}({val}, thread_index_in_threadgroup, simd_lane, simd_group, shared_sums, {num_simd_groups})",
         )
 
     def visit_TileStoreOp(self, op: TileStoreOp):
