@@ -12,9 +12,10 @@ not a straight port.
 """
 from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
-    Value, ProgramIdOp, MakeRangeOp, AddPtrOp, TileBinOp, TileLoadOp, TileStoreOp, ReduceOp,
+    Value, ProgramIdOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
     ZerosOp, ForOp,
 )
+from mini_triton.ir import walk_ops
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.signature import ArgSpec
 
@@ -22,12 +23,37 @@ AXIS_SUFFIX = {0: "x", 1: "y", 2: "z"}
 
 
 class MSLLowering:
-    def __init__(self, arg_names: list[str], constexpr_values: dict | None = None):
+    def __init__(self, arg_names: list[str], constexpr_values: dict | None = None, ir_nodes: list | None = None):
         self.env: dict[str, str] = {f"%{n}": n for n in arg_names}
         self.lines: list[str] = []
         self.declared: set[str] = set()
         self.constexpr_values = constexpr_values or {}
         self.uses_reduction = False
+        self.store_target_id = None
+        self._flatten_shape = None
+        if ir_nodes is not None:
+            for node in walk_ops(ir_nodes):
+                if isinstance(node, TileStoreOp):
+                    self.store_target_id = id(node.ptr)
+                elif isinstance(node, DotOp):
+                    # Declare local_row/local_col at the top level, before any
+                    # loop, so they're still in scope after the loop closes --
+                    # c_slice's address (outside the k-loop) needs them too.
+                    self.flatten_index(node.result.type.shape)
+
+
+    def flatten_index(self, shape):
+        """Decodes this thread's (row, col) position within a 2D output
+        tile from thread_index_in_threadgroup. Memoized -- only the first
+        call (triggered by the DotOp pre-scan in __init__) actually emits
+        the declaration; later calls (from visit_TileSliceViewOp, for the
+        store address) just return the same two names."""
+        if self._flatten_shape is None:
+            self._flatten_shape = shape
+            _, cols = shape
+            self.lines.append(f"uint local_row = thread_index_in_threadgroup / {cols};")
+            self.lines.append(f"uint local_col = thread_index_in_threadgroup % {cols};")
+        return "local_row", "local_col"
 
     def define(self, v: Value) -> str:
         """Registers v's MSL variable name (the first time it's produced)
@@ -68,6 +94,16 @@ class MSLLowering:
     # reduce_kernel adds ReduceOp.
     # -------------------------------------------------------------------
 
+    def visit_DotOp(self, op: DotOp):
+        dst = self.define(op.result)
+        lhs, rhs = self.lookup(op.lhs), self.lookup(op.rhs)
+        dtype = op.result.type.msl_dtype
+        K = op.lhs.type.shape[1]
+        local_row, local_col =  self.flatten_index(op.result.type.shape)
+        self.assign(dst, dtype, "0.0f")
+        self.lines.append(f"for (int kk = 0; kk < {K}; kk++) {dst} += {lhs}[{local_row}][kk] * {rhs}[kk][{local_col}];")
+
+    
     def visit_ProgramIdOp(self, op: ProgramIdOp):
         dst = self.define(op.result)
         axis = AXIS_SUFFIX[op.axis]
@@ -97,6 +133,7 @@ class MSLLowering:
         dst = self.define(op.result)
         ptr = self.lookup(op.ptr)
         dtype = op.result.type.msl_dtype
+
         if op.result.type.tile_kind == "scalar":
             if op.mask is None:
                 self.assign(dst, dtype, f"*({ptr})")
@@ -105,9 +142,19 @@ class MSLLowering:
                 other_expr = self.lookup(op.other) if op.other is not None else "0.0f"
                 self.assign(dst, dtype, f"({mask_expr} ? (*({ptr})) : {other_expr})")
             return
-        raise NotImplementedError(
-            "array-shaped TileLoadOp isn't ported yet -- not needed until matmul_blocked"
-        )
+        shape = op.result.type.shape
+        strides = op.ptr.type.strides
+        dims = "".join(f"[{d}]" for d in shape)
+        self.lines.append(f"{dtype} {dst}{dims};")
+        self.declared.add(dst)
+        if len(shape) == 1:
+            self.lines.append(f"for (int i0 = 0; i0 < {shape[0]}; i0++) {dst}[i0] = *({ptr} + i0*{strides[0]});")
+        elif len(shape) == 2:
+            self.lines.append(f"for (int i0 = 0; i0 < {shape[0]}; i0++) for (int i1 = 0; i1 < {shape[1]}; i1++) "
+                        f"{dst}[i0][i1] = *({ptr} + i0*{strides[0]} + i1*{strides[1]});")
+        else:
+            raise NotImplementedError(f"visit_TileLoadOp only handles 1D/2D under Variant A, got {shape}")
+
 
     def visit_ReduceOp(self, op: ReduceOp):
         dst = self.define(op.result)
@@ -158,6 +205,30 @@ class MSLLowering:
 
         for entry_name, result_val in zip(entry_names, op.result_values):
             self.env[result_val.name] = entry_name
+    
+    def visit_TileSliceViewOp(self, op: TileSliceViewOp):
+        dst = self.define(op.result)
+        base = self.lookup(op.source)
+        strides = op.result.type.strides   # same per-axis strides as the base buffer
+        is_store_target = self.store_target_id is not None and id(op.result) == self.store_target_id
+
+        terms = []
+        axis = 0
+        for offset, stride in zip(op.offsets, strides):
+            if stride == 0:
+                continue  # a newaxis dim (visit_Subscript's `None`-index case) -- contributes nothing to the address
+            offset_expr = str(offset) if isinstance(offset, int) else self.lookup(offset)
+            if is_store_target:
+                local_row, local_col = self.flatten_index(self._flatten_shape) # already memoized from DotOp
+                extra = local_row if axis == 0 else local_col
+                offset_expr = f"{offset_expr} + {extra}"
+            terms.append(f"({offset_expr}) * {stride}" if stride != 1 else f"({offset_expr})")
+            axis += 1
+        offset_expr = " + ".join(terms) if terms else "0"
+        # auto inherits the base pointer's exact type (including const-ness),
+        # same reasoning as visit_AddPtrOp -- this is just AddPtrOp's single-
+        # offset model generalized to however many axes this slice spans.
+        self.lines.append(f"auto {dst} = {base} + ({offset_expr});")
 
     def visit_TileStoreOp(self, op: TileStoreOp):
         ptr = self.lookup(op.ptr)
@@ -178,7 +249,7 @@ def generate_msl(
     constexpr_values: dict,
     kernel_name: str,
 ) -> str:
-    visitor = MSLLowering([spec.name for spec in arg_specs], constexpr_values)
+    visitor = MSLLowering([spec.name for spec in arg_specs], constexpr_values, ir_nodes)
     body = visitor.visit(ir_nodes)
 
     args = [f"{spec.msl_decl} {spec.name} [[buffer({spec.index})]]" for spec in arg_specs]
