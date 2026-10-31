@@ -13,6 +13,7 @@ not a straight port.
 from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
     Value, ProgramIdOp, MakeRangeOp, AddPtrOp, TileBinOp, TileLoadOp, TileStoreOp, ReduceOp,
+    ZerosOp, ForOp,
 )
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.signature import ArgSpec
@@ -63,7 +64,8 @@ class MSLLowering:
 
     # -------------------------------------------------------------------
     # visit_*: ported one op/one coverage-target kernel at a time -- see
-    # this module's docstring. vector_add needs exactly these six.
+    # this module's docstring. vector_add/scale_kernel need the first six;
+    # reduce_kernel adds ReduceOp.
     # -------------------------------------------------------------------
 
     def visit_ProgramIdOp(self, op: ProgramIdOp):
@@ -120,6 +122,42 @@ class MSLLowering:
             dst, "float",
             f"{fn}({val}, thread_index_in_threadgroup, simd_lane, simd_group, shared_sums, {num_simd_groups})",
         )
+
+    def visit_ZerosOp(self, op: ZerosOp):
+        # Flattening: each thread owns exactly one scalar of the logical
+        # tile under the M4 flatten mapping, regardless of this ZerosOp's
+        # declared shape -- a (1,), (BLOCK_N,), or (BLOCK_M, BLOCK_N) zeros
+        # all lower to the same single zero-initialized register. (A 2D
+        # output-tile accumulator whose *consumers* need local_row/local_col
+        # decoding -- matmul_blocked's DotOp -- is a separate concern, not
+        # ported here yet; see this module's docstring.)
+        dst = self.define(op.result)
+        dtype = op.result.type.msl_dtype
+        self.assign(dst, dtype, "0.0f")
+
+    def visit_ForOp(self, op: ForOp):
+        idx = self.define(op.induction_var)
+        entry_names = [self.lookup(v) for v in op.iter_args]
+        for name in entry_names:
+            self.declared.add(name)  # mark pre-declared so the body reassigns, not redeclares
+
+        start, stop, step = self.lookup(op.start), self.lookup(op.stop), self.lookup(op.step)
+        self.lines.append(f"for (int {idx} = {start}; {idx} < {stop}; {idx} += {step}) {{")
+        outer_lines, self.lines = self.lines, []
+
+        self.visit(op.body)
+
+        for entry_name, yielded in zip(entry_names, op.yielded):
+            yielded_expr = self.lookup(yielded)
+            if yielded_expr != entry_name:
+                self.lines.append(f"{entry_name} = {yielded_expr};")
+
+        inner_lines, self.lines = self.lines, outer_lines
+        self.lines.extend(f"    {line}" for line in inner_lines)
+        self.lines.append("}")
+
+        for entry_name, result_val in zip(entry_names, op.result_values):
+            self.env[result_val.name] = entry_name
 
     def visit_TileStoreOp(self, op: TileStoreOp):
         ptr = self.lookup(op.ptr)
