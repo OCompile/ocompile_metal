@@ -13,7 +13,7 @@ not a straight port.
 from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
     Value, ProgramIdOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
-    ZerosOp, ForOp,
+    ZerosOp, ForOp, UnaryOp, IfOp,
 )
 from mini_triton.ir import walk_ops
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
@@ -129,6 +129,13 @@ class MSLLowering:
         dtype = op.result.type.msl_dtype
         self.assign(dst, dtype, f"({lhs} {op.op} {rhs})")
 
+    def visit_UnaryOp(self, op: UnaryOp):
+        dst = self.define(op.result)
+        operand = self.lookup(op.operand)
+        dtype = op.result.type.msl_dtype
+        fn = {"exp": "exp"}[op.kind]
+        self.assign(dst, dtype, f"{fn}({operand})")
+
     def visit_TileLoadOp(self, op: TileLoadOp):
         dst = self.define(op.result)
         ptr = self.lookup(op.ptr)
@@ -206,6 +213,23 @@ class MSLLowering:
         for entry_name, result_val in zip(entry_names, op.result_values):
             self.env[result_val.name] = entry_name
     
+    def visit_IfOp(self, op: IfOp):
+        cond = self.lookup(op.condition)
+        self.lines.append(f"if ({cond}) {{")
+        outer_lines, self.lines = self.lines, []
+        self.visit(op.then_body)
+        then_lines, self.lines = self.lines, outer_lines
+        self.lines.extend(f"    {line}" for line in then_lines)
+        self.lines.append("}")
+
+        if op.else_body:
+            self.lines.append("else {")
+            outer_lines, self.lines = self.lines, []
+            self.visit(op.else_body)
+            else_lines, self.lines = self.lines, outer_lines
+            self.lines.extend(f"    {line}" for line in else_lines)
+            self.lines.append("}")
+
     def visit_TileSliceViewOp(self, op: TileSliceViewOp):
         dst = self.define(op.result)
         base = self.lookup(op.source)
