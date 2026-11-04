@@ -480,12 +480,28 @@ class IRBuilder(ast.NodeVisitor):
         self.make_if_op(cond_val, then_body, else_body)
 
     def visit_For(self, node: ast.For):
-        # node.iter must literally be range(...) -- but its bounds can now be
-        # any expression, constexpr or a genuine runtime Value (e.g. a kernel's
-        # own n_elements parameter), mirroring MLIR's scf.for taking its
-        # bounds as plain SSA Values rather than requiring compile-time ints.
-        if not (isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range"):
-            raise NotImplementedError("for loops must iterate over range(...)")
+        # node.iter must be the builtin range(...) or the language module's
+        # own range(...) (Triton calls this tl.range -- a software-pipelining
+        # loop with an extra num_stages=/etc. perf hint on top of plain
+        # range() semantics). Its bounds can be any expression, constexpr or
+        # a genuine runtime Value (e.g. a kernel's own n_elements parameter),
+        # mirroring MLIR's scf.for taking its bounds as plain SSA Values
+        # rather than requiring compile-time ints. This pass is correctness-
+        # only, so the perf hint is simply ignored: only node.iter.args is
+        # ever read below, never node.iter.keywords, so num_stages=... (or
+        # any other such kwarg) is silently dropped rather than acted on.
+        is_plain_range = (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+        )
+        is_language_module_range = (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Attribute)
+            and self._resolve_call_target(node.iter) == "range"
+        )
+        if not (is_plain_range or is_language_module_range):
+            raise NotImplementedError("for loops must iterate over range(...) or the language module's range(...)")
         if not isinstance(node.target, ast.Name):
             raise NotImplementedError(f"Unsupported for-loop target: {ast.dump(node.target)}")
 
@@ -508,6 +524,29 @@ class IRBuilder(ast.NodeVisitor):
 
         target_name = node.target.id
         carried_names = self._find_reassigned_names(node.body)
+        for name in carried_names:
+            val = self.symbol_table[name]
+            if val.is_constexpr:
+                # A loop-carried variable needs genuine mutable storage even
+                # when its initial value happens to be a compile-time
+                # constant, since the loop still runs for real at codegen
+                # time (no unrolling) -- lowering a constexpr Value just
+                # inlines its literal text wherever it's read, which breaks
+                # the moment the body tries to mutate it (e.g. `acc = 0`
+                # before `acc = acc + 1` would try to assign into the
+                # literal `0`). Promote it to a real SSA-named Value before
+                # the body is visited, so every read inside the body resolves
+                # to this one variable instead of re-inlining the literal
+                # each time. constant_val is deliberately kept (not cleared)
+                # even though is_constexpr flips to False -- msl_lowering
+                # uses it to emit this variable's one-time initializer right
+                # before the loop starts.
+                self.symbol_table[name] = Value(
+                    name=self.new_ssa_name(f"%{name}"),
+                    type=val.type,
+                    is_constexpr=False,
+                    constant_val=val.constant_val,
+                )
         iter_args = [self.symbol_table[name] for name in carried_names]
 
         induction_var = Value(

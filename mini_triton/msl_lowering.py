@@ -209,9 +209,23 @@ class MSLLowering:
 
     def visit_ForOp(self, op: ForOp):
         idx = self.define(op.induction_var)
-        entry_names = [self.lookup(v) for v in op.iter_args]
-        for name in entry_names:
-            self.declared.add(name)  # mark pre-declared so the body reassigns, not redeclares
+        entry_names = []
+        for iter_arg in op.iter_args:
+            name = self.lookup(iter_arg)
+            if iter_arg.name in self.env:
+                self.declared.add(name)  # mark pre-declared so the body reassigns, not redeclares
+            else:
+                # Never defined by any op -- IRBuilder.visit_For promotes a
+                # loop-carried variable that started as a bare literal (e.g.
+                # `acc = 0`) to a real, non-constexpr SSA Value before
+                # visiting the body (see compiler.py), but that Value still
+                # has no backing declaration anywhere, since nothing ever
+                # called define() on it. Declare and initialize it here,
+                # right before the loop, using the literal constant_val that
+                # promotion deliberately preserved.
+                init_expr = "true" if isinstance(iter_arg.constant_val, bool) else str(iter_arg.constant_val)
+                self.assign(name, iter_arg.type.msl_dtype, init_expr)
+            entry_names.append(name)
 
         start, stop, step = self.lookup(op.start), self.lookup(op.stop), self.lookup(op.step)
         self.lines.append(f"for (int {idx} = {start}; {idx} < {stop}; {idx} += {step}) {{")
