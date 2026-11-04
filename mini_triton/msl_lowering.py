@@ -12,7 +12,7 @@ not a straight port.
 """
 from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
-    Value, ProgramIdOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
+    Value, ProgramIdOp, NumProgramsOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
     ZerosOp, ForOp, UnaryOp, IfOp,
 )
 from mini_triton.ir import walk_ops, build_producer_map
@@ -121,6 +121,11 @@ class MSLLowering:
         dst = self.define(op.result)
         axis = AXIS_SUFFIX[op.axis]
         self.lines.append(f"int {dst} = threadgroup_position_in_grid.{axis};")
+
+    def visit_NumProgramsOp(self, op: NumProgramsOp):
+        dst = self.define(op.result)
+        axis = AXIS_SUFFIX[op.axis]
+        self.lines.append(f"int {dst} = threadgroups_per_grid.{axis};")
 
     def visit_MakeRangeOp(self, op: MakeRangeOp):
         dst = self.define(op.result)
@@ -291,6 +296,7 @@ def generate_msl(
 
     args = [f"{spec.msl_decl} {spec.name} [[buffer({spec.index})]]" for spec in arg_specs]
     args.append("uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]")
+    args.append("uint3 threadgroups_per_grid [[threadgroups_per_grid]]")
     args.append("uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]")
     if visitor.uses_reduction:
         args.append("uint simd_lane [[thread_index_in_simdgroup]]")
