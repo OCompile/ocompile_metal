@@ -6,8 +6,8 @@ from mini_triton.signature import ArgSpec
 from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
-    TileType, Value, IRNode, 
-    MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
+    TileType, Value, IRNode,
+    MakeRangeOp, AddPtrOp, ProgramIdOp, NumProgramsOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
     ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp
 )
 
@@ -291,6 +291,12 @@ class IRBuilder(ast.NodeVisitor):
         """Build (and record) a ProgramIdOp."""
         result = Value(name=self.new_ssa_name("%pid"), type=TileType(dtype="int32", shape=()))
         self.ir_nodes.append(ProgramIdOp(result=result, axis=axis))
+        return result
+
+    def make_num_programs(self, axis: int) -> Value:
+        """Build (and record) a NumProgramsOp."""
+        result = Value(name=self.new_ssa_name("%num_programs"), type=TileType(dtype="int32", shape=()))
+        self.ir_nodes.append(NumProgramsOp(result=result, axis=axis))
         return result
 
     def make_range(self, start: int, end: int) -> Value:
@@ -589,6 +595,13 @@ class IRBuilder(ast.NodeVisitor):
                 raise NotImplementedError("tl.program_id requires an axis argument.")
             axis = self._eval_const_int(axis_node)
             return self.make_program_id(axis)
+
+        if attr == "num_programs":
+            axis_node = self._extract_arg(node, 0, "axis")
+            if axis_node is None:
+                raise NotImplementedError("tl.num_programs requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
+            return self.make_num_programs(axis)
 
         if attr == "sum":
             arg_val = self.visit(node.args[0])
