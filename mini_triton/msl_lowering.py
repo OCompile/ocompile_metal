@@ -30,7 +30,7 @@ class MSLLowering:
         self.constexpr_values = constexpr_values or {}
         self.uses_reduction = False
         self.store_target_id = None
-        self._flatten_shape = None
+        self._flatten_shapes: list[tuple[int, int]] = [] 
         if ir_nodes is not None:
             for node in walk_ops(ir_nodes):
                 if isinstance(node, TileStoreOp):
@@ -54,23 +54,19 @@ class MSLLowering:
         call (triggered by the store-target pre-scan in __init__) actually
         emits the declaration; later calls (from visit_DotOp, and from
         visit_TileSliceViewOp for the store address) just return the same
-        two names. A later call with a shape that disagrees with what's
-        already primed raises rather than silently reusing the wrong
-        decode -- supporting more than one flatten shape per kernel is a
-        separate, not-yet-implemented generalization."""
-        if self._flatten_shape is not None:
-            if shape != self._flatten_shape:
-                raise NotImplementedError(
-                    f"flatten_index called with shape {shape}, but {self._flatten_shape} "
-                    "was already primed -- multiple differently-shaped flatten targets "
-                    "in one kernel aren't supported yet."
-                )
-            return "local_row", "local_col"
-        self._flatten_shape = shape
+        two names. Each distinct shape gets its own uniquely-named pair,
+        declared once and reused -- two targets sharing a shape collapse
+        onto the same names; different shapes each get their own."""
+        if shape in self._flatten_shapes:
+            idx = self._flatten_shapes.index(shape)
+            return f"local_row_{idx}", f"local_col_{idx}"
+        idx = len(self._flatten_shapes)
+        self._flatten_shapes.append(shape)
         _, cols = shape
-        self.lines.append(f"uint local_row = thread_index_in_threadgroup / {cols};")
-        self.lines.append(f"uint local_col = thread_index_in_threadgroup % {cols};")
-        return "local_row", "local_col"
+        row_name, col_name = f"local_row_{idx}", f"local_col_{idx}"
+        self.lines.append(f"uint {row_name} = thread_index_in_threadgroup / {cols};")
+        self.lines.append(f"uint {col_name} = thread_index_in_threadgroup % {cols};")
+        return row_name, col_name
 
     def define(self, v: Value) -> str:
         """Registers v's MSL variable name (the first time it's produced)
@@ -260,7 +256,7 @@ class MSLLowering:
                 continue  # a newaxis dim (visit_Subscript's `None`-index case) -- contributes nothing to the address
             offset_expr = str(offset) if isinstance(offset, int) else self.lookup(offset)
             if is_store_target:
-                local_row, local_col = self.flatten_index(self._flatten_shape) # already memoized from DotOp
+                local_row, local_col = self.flatten_index(tuple(op.slice_shape))
                 extra = local_row if axis == 0 else local_col
                 offset_expr = f"{offset_expr} + {extra}"
             terms.append(f"({offset_expr}) * {stride}" if stride != 1 else f"({offset_expr})")
