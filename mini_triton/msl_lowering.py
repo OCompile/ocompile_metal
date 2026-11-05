@@ -15,7 +15,7 @@ from mini_triton.ir import (
     Value, ProgramIdOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
     ZerosOp, ForOp, UnaryOp, IfOp,
 )
-from mini_triton.ir import walk_ops
+from mini_triton.ir import walk_ops, build_producer_map
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.signature import ArgSpec
 
@@ -35,24 +35,41 @@ class MSLLowering:
             for node in walk_ops(ir_nodes):
                 if isinstance(node, TileStoreOp):
                     self.store_target_id = id(node.ptr)
-                elif isinstance(node, DotOp):
-                    # Declare local_row/local_col at the top level, before any
-                    # loop, so they're still in scope after the loop closes --
-                    # c_slice's address (outside the k-loop) needs them too.
-                    self.flatten_index(node.result.type.shape)
+            if self.store_target_id is not None:
+                # Prime local_row/local_col from the store target's own shape --
+                # not from whether a DotOp happens to exist (that was the #31-tier
+                # bug: a kernel with a 2D sliced store target but no DotOp, e.g.
+                # softmax, would never get primed and crash in flatten_index below).
+                # This runs at the top level, before any loop body is visited, so
+                # the declaration is always in scope regardless of where in the
+                # kernel the store target textually sits.
+                producer = build_producer_map(ir_nodes).get(self.store_target_id)
+                if isinstance(producer, TileSliceViewOp) and len(producer.slice_shape) == 2:
+                    self.flatten_index(tuple(producer.slice_shape))
 
 
     def flatten_index(self, shape):
         """Decodes this thread's (row, col) position within a 2D output
         tile from thread_index_in_threadgroup. Memoized -- only the first
-        call (triggered by the DotOp pre-scan in __init__) actually emits
-        the declaration; later calls (from visit_TileSliceViewOp, for the
-        store address) just return the same two names."""
-        if self._flatten_shape is None:
-            self._flatten_shape = shape
-            _, cols = shape
-            self.lines.append(f"uint local_row = thread_index_in_threadgroup / {cols};")
-            self.lines.append(f"uint local_col = thread_index_in_threadgroup % {cols};")
+        call (triggered by the store-target pre-scan in __init__) actually
+        emits the declaration; later calls (from visit_DotOp, and from
+        visit_TileSliceViewOp for the store address) just return the same
+        two names. A later call with a shape that disagrees with what's
+        already primed raises rather than silently reusing the wrong
+        decode -- supporting more than one flatten shape per kernel is a
+        separate, not-yet-implemented generalization."""
+        if self._flatten_shape is not None:
+            if shape != self._flatten_shape:
+                raise NotImplementedError(
+                    f"flatten_index called with shape {shape}, but {self._flatten_shape} "
+                    "was already primed -- multiple differently-shaped flatten targets "
+                    "in one kernel aren't supported yet."
+                )
+            return "local_row", "local_col"
+        self._flatten_shape = shape
+        _, cols = shape
+        self.lines.append(f"uint local_row = thread_index_in_threadgroup / {cols};")
+        self.lines.append(f"uint local_col = thread_index_in_threadgroup % {cols};")
         return "local_row", "local_col"
 
     def define(self, v: Value) -> str:
