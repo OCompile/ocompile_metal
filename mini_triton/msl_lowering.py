@@ -21,6 +21,9 @@ from mini_triton.ir import walk_ops, build_producer_map
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.signature import ArgSpec
 
+from contextlib import contextmanager
+
+
 AXIS_SUFFIX = {0: "x", 1: "y", 2: "z"}
 
 
@@ -31,6 +34,7 @@ class MSLLowering:
         self.declared: set[str] = set()
         self.constexpr_values = constexpr_values or {}
         self.uses_reduction = False
+        self.reduce_result_ids: set = set()
         self.store_target_id = None
         self._flatten_shapes: list[tuple[int, int]] = [] 
         if ir_nodes is not None:
@@ -49,6 +53,16 @@ class MSLLowering:
                 if isinstance(producer, TileSliceViewOp) and len(producer.slice_shape) == 2:
                     self.flatten_index(tuple(producer.slice_shape))
 
+    @contextmanager
+    def _nested_block(self):
+        outer_lines, outer_declared = self.lines, self.declared      # <- runs on entry
+        self.lines, self.declared = [], set(self.declared)           # <- runs on entry
+        try:
+            yield                                                      # <- pauses here; "with" body runs
+        finally:
+            inner_lines = self.lines                                  # <- runs on exit
+            self.lines, self.declared = outer_lines, outer_declared    # <- runs on exit
+            self.lines.extend(f"    {line}" for line in inner_lines)   # <- runs on exit
 
     def flatten_index(self, shape):
         """Decodes this thread's (row, col) position within a 2D output
@@ -196,6 +210,7 @@ class MSLLowering:
         val = self.lookup(op.source)
 
         self.uses_reduction = True
+        self.reduce_result_ids.add(id(op.result))
         fn = {"sum": "mt_block_sum", "max": "mt_block_max"}[op.kind]
         block_size = infer_threads_per_threadgroup(self.constexpr_values)
         num_simd_groups = (block_size + 31) // 32
@@ -239,17 +254,13 @@ class MSLLowering:
 
         start, stop, step = self.lookup(op.start), self.lookup(op.stop), self.lookup(op.step)
         self.lines.append(f"for (int {idx} = {start}; {idx} < {stop}; {idx} += {step}) {{")
-        outer_lines, self.lines = self.lines, []
+        with self._nested_block():
+            self.visit(op.body)
+            for entry_name, yielded in zip(entry_names, op.yielded):
+                yielded_expr = self.lookup(yielded)
+                if yielded_expr != entry_name:
+                    self.lines.append(f"{entry_name} = {yielded_expr};")
 
-        self.visit(op.body)
-
-        for entry_name, yielded in zip(entry_names, op.yielded):
-            yielded_expr = self.lookup(yielded)
-            if yielded_expr != entry_name:
-                self.lines.append(f"{entry_name} = {yielded_expr};")
-
-        inner_lines, self.lines = self.lines, outer_lines
-        self.lines.extend(f"    {line}" for line in inner_lines)
         self.lines.append("}")
 
         for entry_name, result_val in zip(entry_names, op.result_values):
@@ -303,7 +314,7 @@ class MSLLowering:
         if op.mask is not None:
             mask_expr = self.lookup(op.mask)
             store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
-        if self.uses_reduction:
+        if id(op.value) in self.reduce_result_ids:
             self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
         else:
             self.lines.append(store_stmt)
