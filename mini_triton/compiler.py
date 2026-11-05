@@ -564,9 +564,9 @@ class IRBuilder(ast.NodeVisitor):
         if func_name == "tl.max":
             arg_val = self.visit(node.args[0])
             axis_node = self._extract_arg(node, 1, "axis")
-            if axis_node is None:
-                raise NotImplementedError("tl.max requires an axis argument.")
-            axis = self._eval_const_int(axis_node)
+            # Omitted axis means "reduce the whole tile" -- same convention
+            # the old MSLVisitor already uses for tl.sum.
+            axis = 0 if axis_node is None else self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "max")
 
         if func_name == "tl.program_id":
@@ -579,9 +579,7 @@ class IRBuilder(ast.NodeVisitor):
         if func_name == "tl.sum":
             arg_val = self.visit(node.args[0])
             axis_node = self._extract_arg(node, 1, "axis")
-            if axis_node is None:
-                raise NotImplementedError("tl.sum requires an axis argument.")
-            axis = self._eval_const_int(axis_node)
+            axis = 0 if axis_node is None else self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "sum")
         
         if func_name == "tl.zeros":

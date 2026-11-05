@@ -1,29 +1,34 @@
 # mini_triton/jit.py
+"""
+IR-backed @jit: build_tile_signature -> IRBuilder -> mark_writable_pointers
+-> MSLLowering (mini_triton/msl_lowering.py), instead of jit_old.py's
+direct AST -> MSLVisitor path. Same MiniJITFunction/jit public interface,
+so existing @jit-decorated kernels don't need to change.
+"""
 import ast
 import inspect
-import hashlib  
+import hashlib
 import torch
 from typing import Optional, TypeVar, Callable, Generic
-from mini_triton.compiler import compile_kernel, generate_msl, generate_objc_harness
-from mini_triton.signature import get_kernel_param_types, build_signature
+from mini_triton.compiler import IRBuilder, compile_kernel, generate_objc_harness
+from mini_triton.msl_lowering import generate_msl
+from mini_triton.signature import get_kernel_param_types, build_signature, build_tile_signature, mark_writable_pointers
 
 T = TypeVar("T")
 
 class MiniJITFunction(Generic[T]):
     def __init__(self, fn: T):
         self.fn = fn
-        #Parse the AST immediately upon decoration (The "JIT" phase)
-        self.source_code = inspect.getsource(fn) # type: ignore
+        # Parse the AST immediately upon decoration (the "JIT" phase)
+        self.source_code = inspect.getsource(fn)  # type: ignore
         self.tree = ast.parse(self.source_code)
         self.fn_def = self.tree.body[0]
 
-       # Parse runtime vs constexpr arg names from AST
+        # Parse runtime vs constexpr arg names from AST
         self.runtime_names, self.constexpr_names = get_kernel_param_types(self.fn_def)
         self.all_param_names = [a.arg for a in self.fn_def.args.args]
         self.kernel_cache = {}
 
-
-        
     def __getitem__(self, grid) -> Callable[..., None]:
         """
         This is triggered when the user writes: my_kernel[grid]
@@ -61,9 +66,15 @@ class MiniJITFunction(Generic[T]):
         cache_key = "_".join(cache_parts)
         hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
 
-        # 5. Fetch or Compile
+        # 5. Fetch or Compile -- via IRBuilder -> mark_writable_pointers -> MSLLowering
         if hash_id not in self.kernel_cache:
-            msl_code = generate_msl(self.fn_def, arg_specs, constexpr_values)
+            initial_symbol_table = build_tile_signature(
+                self.runtime_names, runtime_values, self.constexpr_names, constexpr_values
+            )
+            ir_nodes = IRBuilder(self.fn, initial_symbol_table).build()
+            mark_writable_pointers(arg_specs, ir_nodes)
+
+            msl_code = generate_msl(ir_nodes, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
             cpp_source = generate_objc_harness(msl_code, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
             compiled_kernel = compile_kernel(cpp_source, kernel_name=self.fn.__name__)
             self.kernel_cache[hash_id] = compiled_kernel
@@ -90,9 +101,9 @@ class MiniJITFunction(Generic[T]):
 
         # Launch Metal C++ extension kernel
         self.kernel_cache[hash_id].launch(
-            *prepared_runtime_args, 
-            int(grid_dims[0]), 
-            int(grid_dims[1]), 
+            *prepared_runtime_args,
+            int(grid_dims[0]),
+            int(grid_dims[1]),
             int(grid_dims[2])
         )
 
@@ -103,7 +114,7 @@ def jit(fn: Optional[T] = None) -> MiniJITFunction[T] | Callable[[T], MiniJITFun
     def decorator(func: T) -> MiniJITFunction[T]:
         assert callable(func)
         return MiniJITFunction(func)
-    
+
     # If called without parentheses: @jit
     if fn is not None:
         return decorator(fn)
