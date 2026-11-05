@@ -1,6 +1,7 @@
 import ast
 import hashlib
 import inspect
+import mini_triton.language as _language_module
 from mini_triton.signature import ArgSpec
 from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
@@ -189,6 +190,17 @@ class IRBuilder(ast.NodeVisitor):
             )
         return lhs, rhs
 
+    def _resolve_call_target(self, node: ast.Call):
+        base = node.func.value
+        #must be Name
+        if not isinstance(base, ast.Name):
+            return None
+        bound = self.func.__globals__.get(base.id)
+        if bound is not _language_module:
+            return None 
+        return node.func.attr
+
+    
     def make_add_ptr(self, ptr_val: Value, offsets_val: Value) -> Value:
         """Build (and record) an AddPtrOp. The one place that knows
         what valid pointer arithmetic looks like."""
@@ -539,29 +551,31 @@ class IRBuilder(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call):
         # Handles: tl.load(A_slice)
-        func_name = f"{node.func.value.id}.{node.func.attr}"
+        attr = self._resolve_call_target(node)
+        if attr is None:
+            raise NotImplementedError(f"Unhandled call: not a call into the language module: {ast.dump(node.func)}")
 
-        if func_name == "tl.arange":
+        if attr == "arange":
             start = self._eval_const_int(node.args[0])
             end = self._eval_const_int(node.args[1])
             return self.make_range(start, end)
 
-        if func_name == "tl.dot":
+        if attr == "dot":
             lhs_val = self.visit(node.args[0])
             rhs_val = self.visit(node.args[1])
             return self.make_dot(lhs_val, rhs_val)
 
-        if func_name == "tl.exp":
+        if attr == "exp":
             arg_val = self.visit(node.args[0])
             return self.make_unary(arg_val, "exp")
 
-        if func_name == "tl.load":
+        if attr == "load":
             arg_val = self.visit(node.args[0])
             mask_val = self._resolve_kwarg(node, "mask")
             other_val = self._resolve_kwarg(node, "other")
             return self.make_tile_load(arg_val, mask_val, other_val)
 
-        if func_name == "tl.max":
+        if attr == "max":
             arg_val = self.visit(node.args[0])
             axis_node = self._extract_arg(node, 1, "axis")
             # Omitted axis means "reduce the whole tile" -- same convention
@@ -569,20 +583,20 @@ class IRBuilder(ast.NodeVisitor):
             axis = 0 if axis_node is None else self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "max")
 
-        if func_name == "tl.program_id":
+        if attr == "program_id":
             axis_node = self._extract_arg(node, 0, "axis")
             if axis_node is None:
                 raise NotImplementedError("tl.program_id requires an axis argument.")
             axis = self._eval_const_int(axis_node)
             return self.make_program_id(axis)
 
-        if func_name == "tl.sum":
+        if attr == "sum":
             arg_val = self.visit(node.args[0])
             axis_node = self._extract_arg(node, 1, "axis")
             axis = 0 if axis_node is None else self._eval_const_int(axis_node)
             return self.make_reduce(arg_val, axis, "sum")
         
-        if func_name == "tl.zeros":
+        if attr == "zeros":
             shape_node = self._extract_arg(node, 0, "shape")
             dtype_node = self._extract_arg(node, 1, "dtype")
 
@@ -594,7 +608,7 @@ class IRBuilder(ast.NodeVisitor):
             dtype_name = getattr(dtype_node, "attr", getattr(dtype_node, "id", "float32")) if dtype_node is not None else "float32"
             return self.make_zeros(shape, dtype_name)
 
-        raise NotImplementedError(f"Unhandled call: {func_name}")
+        raise NotImplementedError(f"Unhandled call: {attr}")
 
     def visit_Compare(self, node: ast.Compare) -> Value:
         if len(node.ops) != 1:
@@ -608,16 +622,20 @@ class IRBuilder(ast.NodeVisitor):
         if not isinstance(node.value, ast.Call):
             return
         call = node.value
-        func_name = f"{call.func.value.id}.{call.func.attr}"
+        attr = self._resolve_call_target(call)
+        if attr is None:
+            raise NotImplementedError(
+                f"Unhandled expression-statement call: not a call into the language module: {ast.dump(call.func)}"
+            )
 
-        if func_name == "tl.store":
+        if attr == "store":
             ptr_val = self.visit(call.args[0])
             value_val = self.visit(call.args[1])
             mask_val = self._resolve_kwarg(call, "mask")
             self.make_store(ptr_val, value_val, mask_val)
             return
 
-        raise NotImplementedError(f"Unhandled expression-statement call: {func_name}")
+        raise NotImplementedError(f"Unhandled expression-statement call: {attr}")
 
     def visit_Subscript(self, node: ast.Subscript) -> Value:
         base_val = self.visit(node.value)
