@@ -579,6 +579,26 @@ class IRBuilder(ast.NodeVisitor):
     def visit_Name(self, node: ast.Name) -> Value:
         return self.symbol_table[node.id]
 
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> Value:
+        # Python's own unary operators (-x, not x, ...) -- unrelated to our
+        # own IR's UnaryOp dataclass (tl.exp etc.), which is only ever
+        # reached via visit_Call. Scoped to just the constexpr case for now
+        # (e.g. -float('inf')): negating an already-known compile-time
+        # constant is pure constant-folding, same category as
+        # visit_Constant, so it builds a Value directly rather than
+        # recording a real IR op. Negating a genuine runtime value (e.g.
+        # `-x` where x is a loaded tile) isn't handled yet -- that would
+        # need an actual op recorded and lowered, not just folded here.
+        operand_val = self.visit(node.operand)
+        if isinstance(node.op, ast.USub) and operand_val.is_constexpr:
+            return Value(
+                name=str(-operand_val.constant_val),
+                type=operand_val.type,
+                is_constexpr=True,
+                constant_val=-operand_val.constant_val,
+            )
+        raise NotImplementedError(f"Unsupported unary op: {ast.dump(node)}")
+
     def visit_BinOp(self, node: ast.BinOp) -> Value:
         lhs_val: Value = self.visit(node.left)
         rhs_val: Value = self.visit(node.right)
@@ -595,6 +615,21 @@ class IRBuilder(ast.NodeVisitor):
         return self.make_binop(op_symbol, lhs_val, rhs_val)
 
     def visit_Call(self, node: ast.Call):
+        # A bare `float(...)` call (e.g. `-float('inf')`, Python's idiom for
+        # writing infinity -- there's no literal syntax for it) isn't a call
+        # into the language module at all; it's a Python builtin we fold at
+        # compile time. Checked before _resolve_call_target, which assumes
+        # node.func is always an Attribute (tl.foo) and would crash on this
+        # bare Name otherwise.
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "float"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+        ):
+            val = float(node.args[0].value)
+            return Value(name=str(val), type=TileType(dtype="float32"), is_constexpr=True, constant_val=val)
+
         # Handles: tl.load(A_slice)
         attr = self._resolve_call_target(node)
         if attr is None:

@@ -10,6 +10,8 @@ flatten_index) -- that's tangled up with a known ZerosOp conflation bug
 (see memory/project notes) and needs its own fix before it belongs here,
 not a straight port.
 """
+import math
+
 from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
     Value, ProgramIdOp, NumProgramsOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
@@ -80,7 +82,15 @@ class MSLLowering:
         """Resolves a Value already defined elsewhere to its MSL name --
         a constexpr renders as a literal, anything else as its variable name."""
         if v.is_constexpr:
-            return "true" if isinstance(v.constant_val, bool) else str(v.constant_val)
+            if isinstance(v.constant_val, bool):
+                return "true" if v.constant_val else "false"
+            # Python's str() on an infinite float gives "inf"/"-inf", not
+            # valid MSL -- Metal (like C/C++) only provides the INFINITY
+            # macro; negative infinity is just -INFINITY, not a literal of
+            # its own.
+            if isinstance(v.constant_val, float) and math.isinf(v.constant_val):
+                return "-INFINITY" if v.constant_val < 0 else "INFINITY"
+            return str(v.constant_val)
         return self.env.get(v.name, v.name.lstrip("%"))
 
     def assign(self, dst: str, dtype: str, expr: str):
