@@ -6,8 +6,8 @@ from mini_triton.signature import ArgSpec
 from torch.utils.cpp_extension import load_inline
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
-    TileType, Value, IRNode, 
-    MakeRangeOp, AddPtrOp, ProgramIdOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
+    TileType, Value, IRNode,
+    MakeRangeOp, AddPtrOp, ProgramIdOp, NumProgramsOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
     ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp
 )
 
@@ -293,6 +293,12 @@ class IRBuilder(ast.NodeVisitor):
         self.ir_nodes.append(ProgramIdOp(result=result, axis=axis))
         return result
 
+    def make_num_programs(self, axis: int) -> Value:
+        """Build (and record) a NumProgramsOp."""
+        result = Value(name=self.new_ssa_name("%num_programs"), type=TileType(dtype="int32", shape=()))
+        self.ir_nodes.append(NumProgramsOp(result=result, axis=axis))
+        return result
+
     def make_range(self, start: int, end: int) -> Value:
         """Build (and record) a MakeRangeOp."""
         result_val = Value(
@@ -474,12 +480,28 @@ class IRBuilder(ast.NodeVisitor):
         self.make_if_op(cond_val, then_body, else_body)
 
     def visit_For(self, node: ast.For):
-        # node.iter must literally be range(...) -- but its bounds can now be
-        # any expression, constexpr or a genuine runtime Value (e.g. a kernel's
-        # own n_elements parameter), mirroring MLIR's scf.for taking its
-        # bounds as plain SSA Values rather than requiring compile-time ints.
-        if not (isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range"):
-            raise NotImplementedError("for loops must iterate over range(...)")
+        # node.iter must be the builtin range(...) or the language module's
+        # own range(...) (Triton calls this tl.range -- a software-pipelining
+        # loop with an extra num_stages=/etc. perf hint on top of plain
+        # range() semantics). Its bounds can be any expression, constexpr or
+        # a genuine runtime Value (e.g. a kernel's own n_elements parameter),
+        # mirroring MLIR's scf.for taking its bounds as plain SSA Values
+        # rather than requiring compile-time ints. This pass is correctness-
+        # only, so the perf hint is simply ignored: only node.iter.args is
+        # ever read below, never node.iter.keywords, so num_stages=... (or
+        # any other such kwarg) is silently dropped rather than acted on.
+        is_plain_range = (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+        )
+        is_language_module_range = (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Attribute)
+            and self._resolve_call_target(node.iter) == "range"
+        )
+        if not (is_plain_range or is_language_module_range):
+            raise NotImplementedError("for loops must iterate over range(...) or the language module's range(...)")
         if not isinstance(node.target, ast.Name):
             raise NotImplementedError(f"Unsupported for-loop target: {ast.dump(node.target)}")
 
@@ -502,6 +524,29 @@ class IRBuilder(ast.NodeVisitor):
 
         target_name = node.target.id
         carried_names = self._find_reassigned_names(node.body)
+        for name in carried_names:
+            val = self.symbol_table[name]
+            if val.is_constexpr:
+                # A loop-carried variable needs genuine mutable storage even
+                # when its initial value happens to be a compile-time
+                # constant, since the loop still runs for real at codegen
+                # time (no unrolling) -- lowering a constexpr Value just
+                # inlines its literal text wherever it's read, which breaks
+                # the moment the body tries to mutate it (e.g. `acc = 0`
+                # before `acc = acc + 1` would try to assign into the
+                # literal `0`). Promote it to a real SSA-named Value before
+                # the body is visited, so every read inside the body resolves
+                # to this one variable instead of re-inlining the literal
+                # each time. constant_val is deliberately kept (not cleared)
+                # even though is_constexpr flips to False -- msl_lowering
+                # uses it to emit this variable's one-time initializer right
+                # before the loop starts.
+                self.symbol_table[name] = Value(
+                    name=self.new_ssa_name(f"%{name}"),
+                    type=val.type,
+                    is_constexpr=False,
+                    constant_val=val.constant_val,
+                )
         iter_args = [self.symbol_table[name] for name in carried_names]
 
         induction_var = Value(
@@ -534,6 +579,26 @@ class IRBuilder(ast.NodeVisitor):
     def visit_Name(self, node: ast.Name) -> Value:
         return self.symbol_table[node.id]
 
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> Value:
+        # Python's own unary operators (-x, not x, ...) -- unrelated to our
+        # own IR's UnaryOp dataclass (tl.exp etc.), which is only ever
+        # reached via visit_Call. Scoped to just the constexpr case for now
+        # (e.g. -float('inf')): negating an already-known compile-time
+        # constant is pure constant-folding, same category as
+        # visit_Constant, so it builds a Value directly rather than
+        # recording a real IR op. Negating a genuine runtime value (e.g.
+        # `-x` where x is a loaded tile) isn't handled yet -- that would
+        # need an actual op recorded and lowered, not just folded here.
+        operand_val = self.visit(node.operand)
+        if isinstance(node.op, ast.USub) and operand_val.is_constexpr:
+            return Value(
+                name=str(-operand_val.constant_val),
+                type=operand_val.type,
+                is_constexpr=True,
+                constant_val=-operand_val.constant_val,
+            )
+        raise NotImplementedError(f"Unsupported unary op: {ast.dump(node)}")
+
     def visit_BinOp(self, node: ast.BinOp) -> Value:
         lhs_val: Value = self.visit(node.left)
         rhs_val: Value = self.visit(node.right)
@@ -550,6 +615,21 @@ class IRBuilder(ast.NodeVisitor):
         return self.make_binop(op_symbol, lhs_val, rhs_val)
 
     def visit_Call(self, node: ast.Call):
+        # A bare `float(...)` call (e.g. `-float('inf')`, Python's idiom for
+        # writing infinity -- there's no literal syntax for it) isn't a call
+        # into the language module at all; it's a Python builtin we fold at
+        # compile time. Checked before _resolve_call_target, which assumes
+        # node.func is always an Attribute (tl.foo) and would crash on this
+        # bare Name otherwise.
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "float"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+        ):
+            val = float(node.args[0].value)
+            return Value(name=str(val), type=TileType(dtype="float32"), is_constexpr=True, constant_val=val)
+
         # Handles: tl.load(A_slice)
         attr = self._resolve_call_target(node)
         if attr is None:
@@ -589,6 +669,13 @@ class IRBuilder(ast.NodeVisitor):
                 raise NotImplementedError("tl.program_id requires an axis argument.")
             axis = self._eval_const_int(axis_node)
             return self.make_program_id(axis)
+
+        if attr == "num_programs":
+            axis_node = self._extract_arg(node, 0, "axis")
+            if axis_node is None:
+                raise NotImplementedError("tl.num_programs requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
+            return self.make_num_programs(axis)
 
         if attr == "sum":
             arg_val = self.visit(node.args[0])

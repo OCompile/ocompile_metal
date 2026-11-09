@@ -194,6 +194,11 @@ class ProgramIdOp(IRNode):
     axis: int
 
 @dataclass
+class NumProgramsOp(IRNode):
+    result: Value
+    axis: int
+
+@dataclass
 class ZerosOp(IRNode):
     """
     A op that carries a information for tl.zeros, 

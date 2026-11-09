@@ -10,14 +10,19 @@ flatten_index) -- that's tangled up with a known ZerosOp conflation bug
 (see memory/project notes) and needs its own fix before it belongs here,
 not a straight port.
 """
+import math
+
 from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
-    Value, ProgramIdOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
+    Value, ProgramIdOp, NumProgramsOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
     ZerosOp, ForOp, UnaryOp, IfOp,
 )
 from mini_triton.ir import walk_ops, build_producer_map
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.signature import ArgSpec
+
+from contextlib import contextmanager
+
 
 AXIS_SUFFIX = {0: "x", 1: "y", 2: "z"}
 
@@ -29,6 +34,7 @@ class MSLLowering:
         self.declared: set[str] = set()
         self.constexpr_values = constexpr_values or {}
         self.uses_reduction = False
+        self.reduce_result_ids: set = set()
         self.store_target_id = None
         self._flatten_shapes: list[tuple[int, int]] = [] 
         if ir_nodes is not None:
@@ -47,6 +53,16 @@ class MSLLowering:
                 if isinstance(producer, TileSliceViewOp) and len(producer.slice_shape) == 2:
                     self.flatten_index(tuple(producer.slice_shape))
 
+    @contextmanager
+    def _nested_block(self):
+        outer_lines, outer_declared = self.lines, self.declared      # <- runs on entry
+        self.lines, self.declared = [], set(self.declared)           # <- runs on entry
+        try:
+            yield                                                      # <- pauses here; "with" body runs
+        finally:
+            inner_lines = self.lines                                  # <- runs on exit
+            self.lines, self.declared = outer_lines, outer_declared    # <- runs on exit
+            self.lines.extend(f"    {line}" for line in inner_lines)   # <- runs on exit
 
     def flatten_index(self, shape):
         """Decodes this thread's (row, col) position within a 2D output
@@ -80,7 +96,15 @@ class MSLLowering:
         """Resolves a Value already defined elsewhere to its MSL name --
         a constexpr renders as a literal, anything else as its variable name."""
         if v.is_constexpr:
-            return "true" if isinstance(v.constant_val, bool) else str(v.constant_val)
+            if isinstance(v.constant_val, bool):
+                return "true" if v.constant_val else "false"
+            # Python's str() on an infinite float gives "inf"/"-inf", not
+            # valid MSL -- Metal (like C/C++) only provides the INFINITY
+            # macro; negative infinity is just -INFINITY, not a literal of
+            # its own.
+            if isinstance(v.constant_val, float) and math.isinf(v.constant_val):
+                return "-INFINITY" if v.constant_val < 0 else "INFINITY"
+            return str(v.constant_val)
         return self.env.get(v.name, v.name.lstrip("%"))
 
     def assign(self, dst: str, dtype: str, expr: str):
@@ -121,6 +145,11 @@ class MSLLowering:
         dst = self.define(op.result)
         axis = AXIS_SUFFIX[op.axis]
         self.lines.append(f"int {dst} = threadgroup_position_in_grid.{axis};")
+
+    def visit_NumProgramsOp(self, op: NumProgramsOp):
+        dst = self.define(op.result)
+        axis = AXIS_SUFFIX[op.axis]
+        self.lines.append(f"int {dst} = threadgroups_per_grid.{axis};")
 
     def visit_MakeRangeOp(self, op: MakeRangeOp):
         dst = self.define(op.result)
@@ -181,6 +210,7 @@ class MSLLowering:
         val = self.lookup(op.source)
 
         self.uses_reduction = True
+        self.reduce_result_ids.add(id(op.result))
         fn = {"sum": "mt_block_sum", "max": "mt_block_max"}[op.kind]
         block_size = infer_threads_per_threadgroup(self.constexpr_values)
         num_simd_groups = (block_size + 31) // 32
@@ -204,23 +234,33 @@ class MSLLowering:
 
     def visit_ForOp(self, op: ForOp):
         idx = self.define(op.induction_var)
-        entry_names = [self.lookup(v) for v in op.iter_args]
-        for name in entry_names:
-            self.declared.add(name)  # mark pre-declared so the body reassigns, not redeclares
+        entry_names = []
+        for iter_arg in op.iter_args:
+            name = self.lookup(iter_arg)
+            if iter_arg.name in self.env:
+                self.declared.add(name)  # mark pre-declared so the body reassigns, not redeclares
+            else:
+                # Never defined by any op -- IRBuilder.visit_For promotes a
+                # loop-carried variable that started as a bare literal (e.g.
+                # `acc = 0`) to a real, non-constexpr SSA Value before
+                # visiting the body (see compiler.py), but that Value still
+                # has no backing declaration anywhere, since nothing ever
+                # called define() on it. Declare and initialize it here,
+                # right before the loop, using the literal constant_val that
+                # promotion deliberately preserved.
+                init_expr = "true" if isinstance(iter_arg.constant_val, bool) else str(iter_arg.constant_val)
+                self.assign(name, iter_arg.type.msl_dtype, init_expr)
+            entry_names.append(name)
 
         start, stop, step = self.lookup(op.start), self.lookup(op.stop), self.lookup(op.step)
         self.lines.append(f"for (int {idx} = {start}; {idx} < {stop}; {idx} += {step}) {{")
-        outer_lines, self.lines = self.lines, []
+        with self._nested_block():
+            self.visit(op.body)
+            for entry_name, yielded in zip(entry_names, op.yielded):
+                yielded_expr = self.lookup(yielded)
+                if yielded_expr != entry_name:
+                    self.lines.append(f"{entry_name} = {yielded_expr};")
 
-        self.visit(op.body)
-
-        for entry_name, yielded in zip(entry_names, op.yielded):
-            yielded_expr = self.lookup(yielded)
-            if yielded_expr != entry_name:
-                self.lines.append(f"{entry_name} = {yielded_expr};")
-
-        inner_lines, self.lines = self.lines, outer_lines
-        self.lines.extend(f"    {line}" for line in inner_lines)
         self.lines.append("}")
 
         for entry_name, result_val in zip(entry_names, op.result_values):
@@ -274,7 +314,7 @@ class MSLLowering:
         if op.mask is not None:
             mask_expr = self.lookup(op.mask)
             store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
-        if self.uses_reduction:
+        if id(op.value) in self.reduce_result_ids:
             self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
         else:
             self.lines.append(store_stmt)
@@ -291,6 +331,7 @@ def generate_msl(
 
     args = [f"{spec.msl_decl} {spec.name} [[buffer({spec.index})]]" for spec in arg_specs]
     args.append("uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]")
+    args.append("uint3 threadgroups_per_grid [[threadgroups_per_grid]]")
     args.append("uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]")
     if visitor.uses_reduction:
         args.append("uint simd_lane [[thread_index_in_simdgroup]]")
