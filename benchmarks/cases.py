@@ -7,6 +7,7 @@ from tests.test_compiler_scalekernel import scale_kernel
 from tests.test_compiler_reduce import reduce_kernel
 from tests.test_compiler_vectorsum import vector_sum_kernel
 from tests.test_compiler_softmax import softmax_kernel
+from tests.test_compiler_matmul_blocked import matmul_blocked
 
 
 @dataclass
@@ -64,11 +65,11 @@ BENCH_CASES.extend(
                 ),
                 "kwargs": {"BLOCK_SIZE": 1024},
                 "grid": lambda meta: ((n + meta["BLOCK_SIZE"] - 1) // meta["BLOCK_SIZE"],),
-                "ref_inputs": {"x": x, "y": y},
+                "ref_inputs": {"x": x.to("mps"), "y": y.to("mps")},
             },
             3 * n * 4,  # Read x, read y, write out
             n,
-            lambda refs: lambda: refs["x"].to("mps") + refs["y"].to("mps"),
+            lambda refs: lambda: refs["x"] + refs["y"],
         ),
     )
 )
@@ -90,11 +91,11 @@ BENCH_CASES.extend(
                 ),
                 "kwargs": {"BLOCK_SIZE": 1024},
                 "grid": lambda meta: ((n + meta["BLOCK_SIZE"] - 1) // meta["BLOCK_SIZE"],),
-                "ref_inputs": {"x": x, "scale": scale},
+                "ref_inputs": {"x": x.to("mps"), "scale": scale.to("mps")},
             },
             2 * n * 4,  # Read x, write out
             n,
-            lambda refs: lambda: refs["x"].to("mps") * refs["scale"].to("mps"),
+            lambda refs: lambda: refs["x"] * refs["scale"],
         ),
     )
 )
@@ -115,11 +116,11 @@ BENCH_CASES.extend(
                 ),
                 "kwargs": {"BLOCK_SIZE": 256},
                 "grid": (num_blocks,),
-                "ref_inputs": {"x": x, "num_blocks": num_blocks, "block_size": 256},
+                "ref_inputs": {"x": x.to("mps"), "num_blocks": num_blocks, "block_size": 256},
             },
             n * 4 + num_blocks * 4,
             n - num_blocks,
-            lambda refs: lambda: refs["x"].to("mps").view(refs["num_blocks"], refs["block_size"]).sum(dim=1),
+            lambda refs: lambda: refs["x"].view(refs["num_blocks"], refs["block_size"]).sum(dim=1),
         ),
     )
 )
@@ -140,11 +141,11 @@ BENCH_CASES.extend(
                 ),
                 "kwargs": {"BLOCK_N": 64},
                 "grid": (1,),
-                "ref_inputs": {"x": x},
+                "ref_inputs": {"x": x.to("mps")},
             },
             n * 4 + 4,
             n - 1,
-            lambda refs: lambda: refs["x"].to("mps").sum(),
+            lambda refs: lambda: refs["x"].sum(),
         ),
     )
 )
@@ -172,11 +173,49 @@ BENCH_CASES.extend(
                 ),
                 "kwargs": {"BLOCK_SIZE": dims[2], "num_stages": 2},
                 "grid": (4,),
-                "ref_inputs": {"x": x},
+                "ref_inputs": {"x": x.to("mps")},
             },
             2 * (n_rows * n_cols) * 4,
             (n_rows * n_cols) * 5,
-            lambda refs: lambda: torch.softmax(refs["x"].to("mps"), dim=1),
+            lambda refs: lambda: torch.softmax(refs["x"], dim=1),
+        ),
+    )
+)
+
+# 6. Matmul Blocked Sweep (Parametrized by tuple: (M, N, K))
+# BLOCK_SIZE_M/N/K fixed at 32 (same as the validated sandbox check) -- M, N,
+# K, kept divisible by 32 since this kernel is correctness-only, no masking.
+# bytes_moved accounts for the kernel's actual re-read pattern, not an ideal
+# one: each threadgroup tile reloads its own A/B slice from scratch (no
+# cross-tile shared-memory reuse), so A is reread once per N-tile and B is
+# reread once per M-tile.
+BENCH_CASES.extend(
+    _build_cases(
+        matmul_blocked,
+        name="matmul_blocked",
+        param_sweeps=[
+            (256, 128, 256),
+            (512, 256, 512),
+            (1024, 512, 1024),
+        ],
+        config_fn=lambda dims: (
+            (M := dims[0]) * (N := dims[1]) * (K := dims[2]),
+            lambda: {
+                "args": (
+                    (A := torch.randn(M, K, dtype=torch.float32)),
+                    (B := torch.randn(K, N, dtype=torch.float32)),
+                    torch.zeros(M, N, dtype=torch.float32),
+                ),
+                "kwargs": {
+                    "M": M, "N": N, "K": K,
+                    "BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32,
+                },
+                "grid": lambda meta: (M // meta["BLOCK_SIZE_M"], N // meta["BLOCK_SIZE_N"]),
+                "ref_inputs": {"A": A.to("mps"), "B": B.to("mps")},
+            },
+            (N // 32) * M * K * 4 + (M // 32) * K * N * 4 + M * N * 4,
+            2 * M * N * K,
+            lambda refs: lambda: refs["A"] @ refs["B"],
         ),
     )
 )
