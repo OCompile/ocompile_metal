@@ -1180,20 +1180,52 @@ static NSString *shaderSource = [NSString stringWithUTF8String:R"MSL(
 {msl_code}
 )MSL"];
 
+// device/queue/pipelineState are built once per process (function-local
+// statics, thread-safe init since C++11) and reused across every launch()
+// call -- this module is already one-per-kernel (compile_kernel hashes on
+// source), so there's no cross-kernel collision. Without this, launch()
+// paid a full newLibraryWithSource (MSL shader compile) on every single
+// invocation, which swamps actual GPU execution time and makes any
+// benchmark number meaningless.
+static id<MTLDevice> get_device() {{
+    static id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    return device;
+}}
+
+static id<MTLCommandQueue> get_queue(id<MTLDevice> device) {{
+    static id<MTLCommandQueue> queue = [device newCommandQueue];
+    return queue;
+}}
+
+static id<MTLComputePipelineState> get_pipeline_state(id<MTLDevice> device) {{
+    static id<MTLComputePipelineState> pipelineState = nil;
+    if (pipelineState != nil) {{
+        return pipelineState;
+    }}
+
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:shaderSource options:nil error:&error];
+    if (!library) {{
+        std::cerr << "METAL COMPILATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n";
+        return nil;
+    }}
+
+    id<MTLFunction> function = [library newFunctionWithName:@"{kernel_name}"];
+    pipelineState = [device newComputePipelineStateWithFunction:function error:&error];
+    if (!pipelineState) {{
+        std::cerr << "PIPELINE STATE CREATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n";
+    }}
+    return pipelineState;
+}}
+
 void launch({", ".join(cpp_signature_args)}) {{
     @autoreleasepool {{
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        NSError *error = nil;
-        
-        id<MTLLibrary> library = [device newLibraryWithSource:shaderSource options:nil error:&error];
-        if (!library) {{
-            std::cerr << "METAL COMPILATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n";
+        id<MTLDevice> device = get_device();
+        id<MTLCommandQueue> queue = get_queue(device);
+        id<MTLComputePipelineState> pipelineState = get_pipeline_state(device);
+        if (!pipelineState) {{
             return;
         }}
-        
-        id<MTLFunction> function = [library newFunctionWithName:@"{kernel_name}"];
-        id<MTLComputePipelineState> pipelineState = [device newComputePipelineStateWithFunction:function error:&error];
 
         id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
