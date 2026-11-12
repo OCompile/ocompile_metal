@@ -11,10 +11,16 @@ def matmul_blocked(
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
+
     m_start = pid_m * BLOCK_SIZE_M
     n_start = pid_n * BLOCK_SIZE_N
+
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for k in range(0, K, BLOCK_SIZE_K):
+        # No mask=/other= here -- visit_TileLoadOp bounds-checks a sliced
+        # load automatically against the base tensor's real shape (see
+        # msl_lowering.py), using the slice's own offsets instead of a
+        # hand-built boolean mask.
         a_slice = A_ptr[m_start:m_start + BLOCK_SIZE_M, k:k + BLOCK_SIZE_K]
         a_tile = tl.load(a_slice)
         b_slice = B_ptr[k:k + BLOCK_SIZE_K, n_start:n_start + BLOCK_SIZE_N]
@@ -25,12 +31,14 @@ def matmul_blocked(
 
 
 def test_matmul_blocked():
-    # Sizes/block sizes matching sandbox/check_msl_lower_matmul_blocked.py,
-    # already verified on real Metal hardware through this exact lowering
-    # path -- block sizes divide M/N/K evenly (correctness-only scope, no
-    # masking/boundary handling yet).
-    M, N, K = 256, 128, 256
-    BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 32, 32, 32
+    # M, N stay evenly divisible by their block sizes (the store side has no
+    # bounds-check yet -- a separate, still-open gap). K=300 is NOT evenly
+    # divisible by BLOCK_SIZE_K=128 (chunks are 0:128, 128:256, 256:384 --
+    # the last chunk overruns K by 84), exercising the new automatic
+    # load-side bounds-checking in visit_TileLoadOp on both A's and B's
+    # K-axis slice.
+    M, N, K = 256, 128, 300
+    BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 32, 32, 128
 
     A = torch.randn((M, K), dtype=torch.float32)
     B = torch.randn((K, N), dtype=torch.float32)

@@ -6,16 +6,17 @@ from mini_triton.jit import jit
 def reduce_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    x = tl.load(x_ptr + offsets)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
     s = tl.sum(x)
     tl.store(out_ptr + pid, s)
 
 
 def test_reduce_kernel():
     print("test starting")
-    N = 256
-    BLOCK_SIZE = 64
-    num_blocks = (N + BLOCK_SIZE - 1) // BLOCK_SIZE  # divides evenly here -- no masking needed yet
+    N = 300  # not divisible by BLOCK_SIZE -- exercises the masked load's
+    BLOCK_SIZE = 64  # out-of-bounds lanes (last block only has 44 of 64 in bounds)
+    num_blocks = (N + BLOCK_SIZE - 1) // BLOCK_SIZE
 
     cpu_x = torch.randn(N, dtype=torch.float32)
     cpu_out = torch.zeros(num_blocks, dtype=torch.float32)
@@ -23,7 +24,11 @@ def test_reduce_kernel():
     grid = (num_blocks,)
     reduce_kernel[grid](cpu_x, cpu_out, N, BLOCK_SIZE=BLOCK_SIZE)
 
-    expected = cpu_x.view(num_blocks, BLOCK_SIZE).sum(dim=1)
+    # Pad to a full multiple of BLOCK_SIZE with zeros before reshaping, since
+    # x itself isn't evenly divisible -- matches the masked load's other=0.0
+    # fill for out-of-bounds lanes.
+    pad = num_blocks * BLOCK_SIZE - N
+    expected = torch.cat([cpu_x, torch.zeros(pad)]).view(num_blocks, BLOCK_SIZE).sum(dim=1)
 
     print("Verifying GPU mathematical accuracy against PyTorch...")
     for i in range(num_blocks):

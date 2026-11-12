@@ -36,8 +36,10 @@ class MSLLowering:
         self.uses_reduction = False
         self.reduce_result_ids: set = set()
         self.store_target_id = None
-        self._flatten_shapes: list[tuple[int, int]] = [] 
+        self._flatten_shapes: list[tuple[int, int]] = []
+        self.producers: dict = {}
         if ir_nodes is not None:
+            self.producers = build_producer_map(ir_nodes)
             for node in walk_ops(ir_nodes):
                 if isinstance(node, TileStoreOp):
                     self.store_target_id = id(node.ptr)
@@ -49,7 +51,7 @@ class MSLLowering:
                 # This runs at the top level, before any loop body is visited, so
                 # the declaration is always in scope regardless of where in the
                 # kernel the store target textually sits.
-                producer = build_producer_map(ir_nodes).get(self.store_target_id)
+                producer = self.producers.get(self.store_target_id)
                 if isinstance(producer, TileSliceViewOp) and len(producer.slice_shape) == 2:
                     self.flatten_index(tuple(producer.slice_shape))
 
@@ -196,11 +198,41 @@ class MSLLowering:
         dims = "".join(f"[{d}]" for d in shape)
         self.lines.append(f"{dtype} {dst}{dims};")
         self.declared.add(dst)
+
+        # If op.ptr is a slice of a tensor with a known full shape, bounds-
+        # check each element automatically against that shape -- no mask=/
+        # other= needed from the kernel author for this case. Only looks one
+        # hop back (the slice's own producer), not the full trace_to_root
+        # chain -- sufficient for a direct A_ptr[...]-style slice, not for a
+        # slice-of-a-slice.
+        producer = self.producers.get(id(op.ptr))
+        bounds = None
+        if isinstance(producer, TileSliceViewOp):
+            base_shape = producer.source.type.shape
+            bounds = [
+                (str(off) if isinstance(off, int) else self.lookup(off), extent)
+                for off, extent in zip(producer.offsets, base_shape)
+            ]
+
+        def guard(index_names):
+            if bounds is None:
+                return None
+            terms = [f"({off} + {i}) < {extent}" for (off, extent), i in zip(bounds, index_names)]
+            return " && ".join(terms)
+
         if len(shape) == 1:
-            self.lines.append(f"for (int i0 = 0; i0 < {shape[0]}; i0++) {dst}[i0] = *({ptr} + i0*{strides[0]});")
+            cond = guard(["i0"])
+            access = f"*({ptr} + i0*{strides[0]})"
+            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            self.lines.append(f"for (int i0 = 0; i0 < {shape[0]}; i0++) {dst}[i0] = {assign};")
         elif len(shape) == 2:
-            self.lines.append(f"for (int i0 = 0; i0 < {shape[0]}; i0++) for (int i1 = 0; i1 < {shape[1]}; i1++) "
-                        f"{dst}[i0][i1] = *({ptr} + i0*{strides[0]} + i1*{strides[1]});")
+            cond = guard(["i0", "i1"])
+            access = f"*({ptr} + i0*{strides[0]} + i1*{strides[1]})"
+            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            self.lines.append(
+                f"for (int i0 = 0; i0 < {shape[0]}; i0++) for (int i1 = 0; i1 < {shape[1]}; i1++) "
+                f"{dst}[i0][i1] = {assign};"
+            )
         else:
             raise NotImplementedError(f"visit_TileLoadOp only handles 1D/2D under Variant A, got {shape}")
 
