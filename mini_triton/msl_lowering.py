@@ -38,11 +38,21 @@ class MSLLowering:
         self.store_target_id = None
         self._flatten_shapes: list[tuple[int, int]] = []
         self.producers: dict = {}
+        self.dot_operand_ids: set = set()
+        self.shared_tile_decls: list[str] = []
         if ir_nodes is not None:
             self.producers = build_producer_map(ir_nodes)
             for node in walk_ops(ir_nodes):
                 if isinstance(node, TileStoreOp):
                     self.store_target_id = id(node.ptr)
+                elif isinstance(node, DotOp):
+                    # Known ahead of visiting -- visit_TileLoadOp needs to
+                    # know whether ITS OWN result will later feed a DotOp
+                    # before it decides how to lower the load (cooperative
+                    # shared-memory fill vs. the old private-per-thread
+                    # copy), which a single forward pass can't tell it.
+                    self.dot_operand_ids.add(id(node.lhs))
+                    self.dot_operand_ids.add(id(node.rhs))
             if self.store_target_id is not None:
                 # Prime local_row/local_col from the store target's own shape --
                 # not from whether a DotOp happens to exist (that was the #31-tier
@@ -141,6 +151,12 @@ class MSLLowering:
         local_row, local_col =  self.flatten_index(op.result.type.shape)
         self.assign(dst, dtype, "0.0f")
         self.lines.append(f"for (int kk = 0; kk < {K}; kk++) {dst} += {lhs}[{local_row}][kk] * {rhs}[kk][{local_col}];")
+        # lhs/rhs came from the cooperative shared-memory fill in
+        # visit_TileLoadOp (any DotOp operand always does, by construction
+        # of self.dot_operand_ids) -- every thread must finish reading the
+        # current k-chunk here before the next iteration's fill overwrites
+        # the same shared arrays.
+        self.lines.append("threadgroup_barrier(mem_flags::mem_threadgroup);")
 
     
     def visit_ProgramIdOp(self, op: ProgramIdOp):
@@ -196,8 +212,6 @@ class MSLLowering:
         shape = op.result.type.shape
         strides = op.ptr.type.strides
         dims = "".join(f"[{d}]" for d in shape)
-        self.lines.append(f"{dtype} {dst}{dims};")
-        self.declared.add(dst)
 
         # If op.ptr is a slice of a tensor with a known full shape, bounds-
         # check each element automatically against that shape -- no mask=/
@@ -219,6 +233,35 @@ class MSLLowering:
                 return None
             terms = [f"({off} + {i}) < {extent}" for (off, extent), i in zip(bounds, index_names)]
             return " && ".join(terms)
+
+        if len(shape) == 2 and id(op.result) in self.dot_operand_ids:
+            # Cooperative fill: the whole threadgroup fills ONE shared copy
+            # of this tile together (a grid-stride loop over
+            # thread_index_in_threadgroup, each thread writing a handful of
+            # elements), instead of every thread redundantly copying the
+            # entire tile into its own private memory. Declaration is
+            # hoisted into generate_msl's shared_decl -- threadgroup storage
+            # can't be redeclared inside the k-loop every iteration the way
+            # a private array could be.
+            shared_name = f"shared_{dst}"
+            self.shared_tile_decls.append(f"threadgroup {dtype} {shared_name}{dims};")
+            self.env[op.result.name] = shared_name  # visit_DotOp's lookup() resolves here transparently
+
+            num_threads = infer_threads_per_threadgroup(self.constexpr_values)
+            total = shape[0] * shape[1]
+            cond = guard(["r", "c"])
+            access = f"*({ptr} + r*{strides[0]} + c*{strides[1]})"
+            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            self.lines.append(f"for (int lin = thread_index_in_threadgroup; lin < {total}; lin += {num_threads}) {{")
+            self.lines.append(f"    int r = lin / {shape[1]};")
+            self.lines.append(f"    int c = lin % {shape[1]};")
+            self.lines.append(f"    {shared_name}[r][c] = {assign};")
+            self.lines.append("}")
+            self.lines.append("threadgroup_barrier(mem_flags::mem_threadgroup);")
+            return
+
+        self.lines.append(f"{dtype} {dst}{dims};")
+        self.declared.add(dst)
 
         if len(shape) == 1:
             cond = guard(["i0"])
@@ -372,6 +415,7 @@ def generate_msl(
 
     header = MSL_REDUCTION_HEADER if visitor.uses_reduction else MSL_BASE_HEADER
     shared_decl = "    threadgroup float shared_sums[32];\n" if visitor.uses_reduction else ""
+    shared_decl += "".join(f"    {decl}\n" for decl in visitor.shared_tile_decls)
 
     return f"""{header}
 
