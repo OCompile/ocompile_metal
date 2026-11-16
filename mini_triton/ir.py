@@ -163,6 +163,17 @@ class TileSliceViewOp(IRNode):
     slice_shape: Tuple[int, ...]
 
 @dataclass
+class ExpandDimsOp(IRNode):
+    """x[:, None] / x[None, :] on a register value (not a pointer) -- a
+    broadcast reshape, not memory slicing. Inserts a size-1 axis into
+    source's logical shape at `axis`; codegen is free since the underlying
+    expression never changes, only its shape (consumed later by whatever
+    broadcasts it against another operand)."""
+    result: Value
+    source: Value
+    axis: int
+
+@dataclass
 class TileLoadOp(IRNode):
     result: Value         # Loaded tensor SSA value
     ptr: Value            # Source pointer SSA value
@@ -254,6 +265,11 @@ class IfOp(IRNode):
     def operands(self) -> List[Value]:
         return [self.condition]
 
+@dataclass
+class ExpandDimsOp(IRNode):
+    result: Value
+    source: Value
+    axis: int   # position in the shape tuple where the new size-1 axis goes
 
 # -----------------------------------------------------------------------------
 # 5. Helper functions

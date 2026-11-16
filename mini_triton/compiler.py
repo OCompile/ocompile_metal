@@ -8,7 +8,7 @@ from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
     TileType, Value, IRNode,
     MakeRangeOp, AddPtrOp, ProgramIdOp, NumProgramsOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
-    ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp
+    ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp, ExpandDimsOp
 )
 
 from mini_triton.ir import unify_shapes
@@ -351,6 +351,27 @@ class IRBuilder(ast.NodeVisitor):
         )
         op = TileSliceViewOp(result=result_val, source=base_val, offsets=offsets, slice_shape=list(extents))
         self.ir_nodes.append(op)
+        return result_val
+
+    def make_expand_dims(self, base_val: Value, axis: int) -> Value:
+        """Build (and record) an ExpandDimsOp -- codegen is free, the
+        underlying expression never changes, only the type's logical shape.
+        tile_kind is deliberately left as base_val's own (not promoted to
+        "array") -- nothing is materialized by this op alone; that only
+        happens once a later op actually broadcasts the new axis against
+        something bigger."""
+        shape = list(base_val.type.shape) or [1]
+        shape.insert(axis, 1)
+        result_val = Value(
+            name=self.new_ssa_name("%expand"),
+            type=TileType(
+                dtype=base_val.type.dtype,
+                shape=tuple(shape),
+                memory_space=base_val.type.memory_space,
+                tile_kind=base_val.type.tile_kind,
+            ),
+        )
+        self.ir_nodes.append(ExpandDimsOp(result=result_val, source=base_val, axis=axis))
         return result_val
 
     def make_store(self, ptr_val: Value, value_val: Value, mask_val: Value | None = None) -> None:
@@ -728,6 +749,15 @@ class IRBuilder(ast.NodeVisitor):
         base_val = self.visit(node.value)
         dims = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
 
+        if base_val.type.memory_space != "device":
+            # Indexing a register value isn't memory slicing -- there's no
+            # address to compute an offset against, so this can only mean a
+            # broadcast reshape (x[:, None] / x[None, :]), not a sub-view of
+            # memory. Routed separately rather than through the
+            # offsets/extents/strides loop below, which assumes a real
+            # pointer base throughout.
+            return self._visit_register_subscript(base_val, dims)
+
         offsets: list[int | Value] = []
         extents: list[int] = []
         strides: list[int] = []
@@ -795,6 +825,23 @@ class IRBuilder(ast.NodeVisitor):
             )
 
         return self.make_slice(base_val, offsets, extents, strides)
+
+    def _visit_register_subscript(self, base_val: Value, dims: list) -> Value:
+        """x[:, None] / x[None, :] on a register value -- the only
+        broadcast-reshape pattern supported today. Rejects anything fancier
+        (stepped slices, partial ranges) rather than guessing, matching this
+        compiler's general preference for raising over silently assuming."""
+        none_positions = [i for i, d in enumerate(dims) if isinstance(d, ast.Constant) and d.value is None]
+        if len(dims) != 2 or len(none_positions) != 1:
+            raise NotImplementedError(
+                "Register-value indexing only supports the `[:, None]` / `[None, :]` "
+                "broadcast pattern today."
+            )
+        axis = none_positions[0]
+        other = dims[1 - axis]
+        if not (isinstance(other, ast.Slice) and other.lower is None and other.upper is None and other.step is None):
+            raise NotImplementedError("Expected a bare ':' alongside None for a register-value broadcast.")
+        return self.make_expand_dims(base_val, axis)
 
 
 class MSLVisitor(ast.NodeVisitor):

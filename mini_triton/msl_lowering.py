@@ -15,7 +15,7 @@ import math
 from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
     Value, ProgramIdOp, NumProgramsOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
-    ZerosOp, ForOp, UnaryOp, IfOp,
+    ZerosOp, ForOp, UnaryOp, IfOp, ExpandDimsOp,
 )
 from mini_triton.ir import walk_ops, build_producer_map
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
@@ -172,6 +172,12 @@ class MSLLowering:
     def visit_MakeRangeOp(self, op: MakeRangeOp):
         dst = self.define(op.result)
         self.lines.append(f"int {dst} = thread_index_in_threadgroup + ({op.start});")
+
+    def visit_ExpandDimsOp(self, op: ExpandDimsOp):
+        # Free -- inserting a size-1 axis doesn't change what expression to
+        # evaluate, only its logical shape (consumed later by whatever
+        # broadcasts it against another operand).
+        self.env[op.result.name] = self.lookup(op.source)
 
     def visit_AddPtrOp(self, op: AddPtrOp):
         dst = self.define(op.result)
