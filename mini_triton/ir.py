@@ -174,6 +174,16 @@ class ExpandDimsOp(IRNode):
     axis: int
 
 @dataclass
+class BroadcastOp(IRNode):
+    """Stretches source (shape must broadcast against target_shape per
+    unify_shapes) up to target_shape -- inserted automatically by
+    make_binop/make_compare when their operands' shapes don't already
+    match, so TileBinOp itself never has to handle mismatched shapes."""
+    result: Value
+    source: Value
+    target_shape: Tuple[int, ...]
+
+@dataclass
 class TileLoadOp(IRNode):
     result: Value         # Loaded tensor SSA value
     ptr: Value            # Source pointer SSA value

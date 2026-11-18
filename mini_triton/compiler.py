@@ -8,7 +8,7 @@ from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
     TileType, Value, IRNode,
     MakeRangeOp, AddPtrOp, ProgramIdOp, NumProgramsOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
-    ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp, ExpandDimsOp
+    ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp, ExpandDimsOp, BroadcastOp
 )
 
 from mini_triton.ir import unify_shapes
@@ -227,10 +227,7 @@ class IRBuilder(ast.NodeVisitor):
                 f"— dtype promotion not yet implemented"
             )
         if lhs.type.tile_kind != rhs.type.tile_kind:
-            raise NotImplementedError(
-                f"tile_kind mismatch: {lhs.type.tile_kind} vs {rhs.type.tile_kind} "
-                f"— combining a flattened scalar with a materialized local array isn't supported"
-            )
+            lhs, rhs = self._broadcast_mismatched_kind(lhs, rhs)
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
         result_type = TileType(
             dtype=lhs.type.dtype, shape=result_shape,
@@ -238,6 +235,36 @@ class IRBuilder(ast.NodeVisitor):
         )
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
+        return result_val
+
+    def _broadcast_mismatched_kind(self, lhs: Value, rhs: Value) -> tuple[Value, Value]:
+        """lhs/rhs have different tile_kind -- broadcast whichever one is
+        still "scalar" up to the "array" one's own shape via make_broadcast.
+        NOT based on shape equality: a tile_kind="scalar" value (e.g.
+        offs_n from tl.arange(0, BLOCK_N) where BLOCK_N == the dispatched
+        thread count) can legitimately carry a non-trivial shape already
+        (that's bookkeeping for "one value per thread, BLOCK_N threads,"
+        not "a materialized array one thread can index into") -- gating on
+        tile_kind, not shape, is what keeps that case from being mistaken
+        for an already-broadcast array."""
+        if lhs.type.tile_kind == "array":
+            return lhs, self.make_broadcast(rhs, lhs.type.shape)
+        return self.make_broadcast(lhs, rhs.type.shape), rhs
+
+    def make_broadcast(self, val: Value, target_shape: tuple) -> Value:
+        """Build (and record) a BroadcastOp. Only ever called on the
+        "scalar" side of a tile_kind mismatch (see
+        _broadcast_mismatched_kind) -- always builds a real op, no
+        shape-equality short-circuit, since a scalar's own shape is never a
+        meaningful signal here."""
+        result_val = Value(
+            name=self.new_ssa_name("%bcast"),
+            type=TileType(
+                dtype=val.type.dtype, shape=target_shape,
+                memory_space=val.type.memory_space, tile_kind="array",
+            ),
+        )
+        self.ir_nodes.append(BroadcastOp(result=result_val, source=val, target_shape=target_shape))
         return result_val
 
     def make_compare(self, op_symbol: str, lhs: Value, rhs: Value) -> Value:
@@ -248,10 +275,7 @@ class IRBuilder(ast.NodeVisitor):
                 f"— dtype promotion not yet implemented"
             )
         if lhs.type.tile_kind != rhs.type.tile_kind:
-            raise NotImplementedError(
-                f"tile_kind mismatch: {lhs.type.tile_kind} vs {rhs.type.tile_kind} "
-                f"— combining a flattened scalar with a materialized local array isn't supported"
-            )
+            lhs, rhs = self._broadcast_mismatched_kind(lhs, rhs)
         result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
         result_type = TileType(
             dtype="bool", shape=result_shape,

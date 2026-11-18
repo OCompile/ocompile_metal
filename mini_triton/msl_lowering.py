@@ -15,7 +15,7 @@ import math
 from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
     Value, ProgramIdOp, NumProgramsOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
-    ZerosOp, ForOp, UnaryOp, IfOp, ExpandDimsOp,
+    ZerosOp, ForOp, UnaryOp, IfOp, ExpandDimsOp, BroadcastOp,
 )
 from mini_triton.ir import walk_ops, build_producer_map
 from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
@@ -199,10 +199,45 @@ class MSLLowering:
 
     def visit_TileBinOp(self, op: TileBinOp):
         dst = self.define(op.result)
+        dtype = op.result.type.msl_dtype
+
+        if op.result.type.tile_kind != "array":
+            lhs = self.lookup(op.lhs)
+            rhs = self.lookup(op.rhs)
+            self.assign(dst, dtype, f"({lhs} {op.op} {rhs})")
+            return
+
+        # Array case -- only reachable once make_binop/make_compare's
+        # make_broadcast has run, so both operands are already the same
+        # shape as the result. 1D only for now (see BroadcastOp's own
+        # scope note); anything else raises rather than emitting wrong
+        # indexing silently.
+        shape = op.result.type.shape
+        if len(shape) != 1 or op.lhs.type.shape != shape or op.rhs.type.shape != shape:
+            raise NotImplementedError(
+                f"visit_TileBinOp only handles 1D array results with both operands "
+                f"already broadcast to that shape, got result shape {shape}, "
+                f"lhs shape {op.lhs.type.shape}, rhs shape {op.rhs.type.shape}"
+            )
         lhs = self.lookup(op.lhs)
         rhs = self.lookup(op.rhs)
+        n = shape[0]
+        self.lines.append(f"{dtype} {dst}[{n}];")
+        self.declared.add(dst)
+        self.lines.append(f"for (int i = 0; i < {n}; i++) {dst}[i] = {lhs}[i] {op.op} {rhs}[i];")
+
+    def visit_BroadcastOp(self, op: BroadcastOp):
+        dst = self.define(op.result)
+        src = self.lookup(op.source)
         dtype = op.result.type.msl_dtype
-        self.assign(dst, dtype, f"({lhs} {op.op} {rhs})")
+        if len(op.target_shape) != 1:
+            raise NotImplementedError(
+                f"visit_BroadcastOp only handles 1D target shapes so far, got {op.target_shape}"
+            )
+        n = op.target_shape[0]
+        self.lines.append(f"{dtype} {dst}[{n}];")
+        self.declared.add(dst)
+        self.lines.append(f"for (int i = 0; i < {n}; i++) {dst}[i] = {src};")
 
     def visit_UnaryOp(self, op: UnaryOp):
         dst = self.define(op.result)
