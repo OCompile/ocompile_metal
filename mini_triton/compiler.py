@@ -226,9 +226,7 @@ class IRBuilder(ast.NodeVisitor):
                 f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
                 f"— dtype promotion not yet implemented"
             )
-        if lhs.type.tile_kind != rhs.type.tile_kind:
-            lhs, rhs = self._broadcast_mismatched_kind(lhs, rhs)
-        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        lhs, rhs, result_shape = self._align_binop_operands(lhs, rhs)
         result_type = TileType(
             dtype=lhs.type.dtype, shape=result_shape,
             memory_space=lhs.type.memory_space, tile_kind=lhs.type.tile_kind,
@@ -236,6 +234,32 @@ class IRBuilder(ast.NodeVisitor):
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
         return result_val
+
+    def _align_binop_operands(self, lhs: Value, rhs: Value) -> tuple[Value, Value, tuple]:
+        """Shared by make_binop/make_compare. First resolves a tile_kind
+        mismatch exactly as before (_broadcast_mismatched_kind -- gated on
+        tile_kind, not shape, per the regression that shipped with
+        BroadcastOp). Once both operands share a tile_kind, a SECOND,
+        independent broadcast may still be needed: two operands that are
+        BOTH already tile_kind="array" can still have different shapes
+        that unify_shapes says broadcast together (e.g. offs_m[:,None] < M
+        -> mask_m shape (BM,1) and offs_k[None,:] < K -> mask_k shape
+        (1,BK), combined via mask_m & mask_k into (BM,BK)) --
+        unify_shapes computes the right result shape but never stretches
+        the operand VALUES themselves. This step does that: broadcast
+        whichever array operand's shape doesn't already equal the unified
+        result shape. A tile_kind="scalar" operand is never subject to
+        this second check -- its own shape is bookkeeping, not a real
+        array shape, so shape (in)equality is meaningless for it (same
+        reasoning as _broadcast_mismatched_kind)."""
+        if lhs.type.tile_kind != rhs.type.tile_kind:
+            lhs, rhs = self._broadcast_mismatched_kind(lhs, rhs)
+        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        if lhs.type.tile_kind == "array" and lhs.type.shape != result_shape:
+            lhs = self.make_broadcast(lhs, result_shape)
+        if rhs.type.tile_kind == "array" and rhs.type.shape != result_shape:
+            rhs = self.make_broadcast(rhs, result_shape)
+        return lhs, rhs, result_shape
 
     def _broadcast_mismatched_kind(self, lhs: Value, rhs: Value) -> tuple[Value, Value]:
         """lhs/rhs have different tile_kind -- broadcast whichever one is
@@ -274,9 +298,7 @@ class IRBuilder(ast.NodeVisitor):
                 f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
                 f"— dtype promotion not yet implemented"
             )
-        if lhs.type.tile_kind != rhs.type.tile_kind:
-            lhs, rhs = self._broadcast_mismatched_kind(lhs, rhs)
-        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        lhs, rhs, result_shape = self._align_binop_operands(lhs, rhs)
         result_type = TileType(
             dtype="bool", shape=result_shape,
             memory_space=lhs.type.memory_space, tile_kind=lhs.type.tile_kind,
@@ -398,14 +420,31 @@ class IRBuilder(ast.NodeVisitor):
         tile_kind is deliberately left as base_val's own (not promoted to
         "array") -- nothing is materialized by this op alone; that only
         happens once a later op actually broadcasts the new axis against
-        something bigger."""
+        something bigger.
+
+        The inserted axis gets an explicit stride of 0 -- it has no real
+        backing in memory (visit_ExpandDimsOp's codegen is just an alias
+        to base_val's own lowered name, no second dimension is ever
+        declared), so a real stride here would claim storage that doesn't
+        exist. Without this, TileType.__post_init__ would silently
+        synthesize ordinary contiguous strides for the new shape, which is
+        exactly the bug a real kernel hit: downstream per-axis indexing
+        (visit_TileBinOp/visit_BroadcastOp) trusted that stride to mean
+        "there's a real dimension here to subscript into" and generated
+        invalid double-subscripting into what's actually still a 1D array.
+        base_val's own strides carry through unchanged on every other
+        axis -- same reasoning, this op doesn't change the source's real
+        layout at all."""
         shape = list(base_val.type.shape) or [1]
         shape.insert(axis, 1)
+        strides = list(base_val.type.strides) or [0]
+        strides.insert(axis, 0)
         result_val = Value(
             name=self.new_ssa_name("%expand"),
             type=TileType(
                 dtype=base_val.type.dtype,
                 shape=tuple(shape),
+                strides=tuple(strides),
                 memory_space=base_val.type.memory_space,
                 tile_kind=base_val.type.tile_kind,
             ),

@@ -208,36 +208,117 @@ class MSLLowering:
             return
 
         # Array case -- only reachable once make_binop/make_compare's
-        # make_broadcast has run, so both operands are already the same
-        # shape as the result. 1D only for now (see BroadcastOp's own
-        # scope note); anything else raises rather than emitting wrong
-        # indexing silently.
+        # _align_binop_operands has run, so both operands are already the
+        # same shape as the result. 1D/2D only for now (matching
+        # visit_TileLoadOp's own cap); anything else raises rather than
+        # emitting wrong indexing silently.
         shape = op.result.type.shape
-        if len(shape) != 1 or op.lhs.type.shape != shape or op.rhs.type.shape != shape:
+        if len(shape) > 2 or op.lhs.type.shape != shape or op.rhs.type.shape != shape:
             raise NotImplementedError(
-                f"visit_TileBinOp only handles 1D array results with both operands "
+                f"visit_TileBinOp only handles 1D/2D array results with both operands "
                 f"already broadcast to that shape, got result shape {shape}, "
                 f"lhs shape {op.lhs.type.shape}, rhs shape {op.rhs.type.shape}"
             )
         lhs = self.lookup(op.lhs)
         rhs = self.lookup(op.rhs)
-        n = shape[0]
-        self.lines.append(f"{dtype} {dst}[{n}];")
+        dims = "".join(f"[{d}]" for d in shape)
+        self.lines.append(f"{dtype} {dst}{dims};")
         self.declared.add(dst)
-        self.lines.append(f"for (int i = 0; i < {n}; i++) {dst}[i] = {lhs}[i] {op.op} {rhs}[i];")
+        if len(shape) == 1:
+            n = shape[0]
+            loop_vars = ["i0"]
+            lhs_sub = self._phantom_free_subscript(op.lhs, loop_vars)
+            rhs_sub = self._phantom_free_subscript(op.rhs, loop_vars)
+            self.lines.append(f"for (int i0 = 0; i0 < {n}; i0++) {dst}[i0] = {lhs}{lhs_sub} {op.op} {rhs}{rhs_sub};")
+        else:
+            n0, n1 = shape
+            loop_vars = ["i0", "i1"]
+            lhs_sub = self._phantom_free_subscript(op.lhs, loop_vars)
+            rhs_sub = self._phantom_free_subscript(op.rhs, loop_vars)
+            self.lines.append(
+                f"for (int i0 = 0; i0 < {n0}; i0++) for (int i1 = 0; i1 < {n1}; i1++) "
+                f"{dst}[i0][i1] = {lhs}{lhs_sub} {op.op} {rhs}{rhs_sub};"
+            )
+
+    def _phantom_free_subscript(self, value: Value, loop_vars: list[str]) -> str:
+        """Per-axis subscript string (e.g. "[i0][i1]") for a TileBinOp
+        array operand, once _align_binop_operands has guaranteed its shape
+        exactly matches the result's (so loop_vars line up one-to-one with
+        value's own axes, no padding needed). Skips any axis whose stride
+        is 0 -- an ExpandDimsOp-inserted axis that's never physically
+        materialized (see make_expand_dims in compiler.py and
+        visit_ExpandDimsOp above): there's no real array dimension there
+        to subscript into, so the bracket for it is omitted entirely
+        rather than emitted as `[0]` (which would wrongly assume a real,
+        if trivial, dimension exists)."""
+        return "".join(
+            f"[{loop_vars[axis]}]" for axis, stride in enumerate(value.type.strides) if stride != 0
+        )
 
     def visit_BroadcastOp(self, op: BroadcastOp):
+        """Numpy-style per-axis broadcast of op.source up to op.target_shape,
+        capped at rank 2 (matching this file's existing 1D/2D convention).
+        A tile_kind != "array" source (the already-shipped scalar case,
+        e.g. m_start, or M/K constexprs) isn't a real indexable C array in
+        generated MSL regardless of what its own `shape` says -- that shape
+        is pure bookkeeping (see TileType.tile_kind's docstring in ir.py)
+        -- so it's read as a bare expression at every target position, no
+        indexing at all. A real tile_kind="array" source is left-padded
+        numpy-style against target_shape; each of its own axes either
+        already matches the corresponding (padded) target axis -- indexed
+        with that axis's real loop variable -- or is size 1 and being
+        stretched -- indexed with a literal 0."""
         dst = self.define(op.result)
         src = self.lookup(op.source)
         dtype = op.result.type.msl_dtype
-        if len(op.target_shape) != 1:
+        target_shape = op.target_shape
+        if len(target_shape) > 2:
             raise NotImplementedError(
-                f"visit_BroadcastOp only handles 1D target shapes so far, got {op.target_shape}"
+                f"visit_BroadcastOp only handles up to 2D target shapes, got {target_shape}"
             )
-        n = op.target_shape[0]
-        self.lines.append(f"{dtype} {dst}[{n}];")
+
+        dims = "".join(f"[{d}]" for d in target_shape)
+        self.lines.append(f"{dtype} {dst}{dims};")
         self.declared.add(dst)
-        self.lines.append(f"for (int i = 0; i < {n}; i++) {dst}[i] = {src};")
+
+        source_is_array = op.source.type.tile_kind == "array"
+        source_shape = op.source.type.shape if source_is_array else ()
+        source_strides = op.source.type.strides if source_is_array else ()
+        pad = len(target_shape) - len(source_shape)
+
+        def src_access(loop_vars: list[str]) -> str:
+            if not source_is_array:
+                return src
+            idx = []
+            for axis, size in enumerate(source_shape):
+                target_axis = axis + pad
+                if source_strides[axis] == 0:
+                    # A phantom axis (ExpandDimsOp-inserted, never
+                    # physically materialized) -- nothing to subscript
+                    # into, unlike the size==1 case below where a real
+                    # (if trivial) dimension genuinely exists in memory.
+                    continue
+                if size == target_shape[target_axis]:
+                    idx.append(loop_vars[target_axis])
+                elif size == 1:
+                    idx.append("0")
+                else:
+                    raise NotImplementedError(
+                        f"BroadcastOp source axis {axis} (size {size}) doesn't broadcast "
+                        f"against target axis {target_axis} (size {target_shape[target_axis]})"
+                    )
+            return src + "".join(f"[{i}]" for i in idx)
+
+        if len(target_shape) == 1:
+            n0 = target_shape[0]
+            self.lines.append(f"for (int i0 = 0; i0 < {n0}; i0++) {dst}[i0] = {src_access(['i0'])};")
+        else:
+            n0, n1 = target_shape
+            access = src_access(["i0", "i1"])
+            self.lines.append(
+                f"for (int i0 = 0; i0 < {n0}; i0++) for (int i1 = 0; i1 < {n1}; i1++) "
+                f"{dst}[i0][i1] = {access};"
+            )
 
     def visit_UnaryOp(self, op: UnaryOp):
         dst = self.define(op.result)
