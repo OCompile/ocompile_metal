@@ -203,12 +203,40 @@ class IRBuilder(ast.NodeVisitor):
     
     def make_add_ptr(self, ptr_val: Value, offsets_val: Value) -> Value:
         """Build (and record) an AddPtrOp. The one place that knows
-        what valid pointer arithmetic looks like."""
+        what valid pointer arithmetic looks like.
+
+        result_shape is offsets_val's shape alone UNLESS ptr_val is
+        itself tile_kind="array" -- i.e. ptr_val is a previous AddPtrOp
+        hop's result in a chain (e.g. the first AddPtrOp in
+        A_ptr + offs_m[:,None]*stride_am + offs_k[None,:]*stride_ak,
+        whose own result is shape (BM,1), consumed by the second hop with
+        offsets shape (1,BK) -- that needs unifying into (BM,BK), or the
+        second hop would silently drop the first hop's shape). A plain
+        kernel pointer argument is tile_kind="scalar" even though its own
+        `shape` is non-trivial -- that shape describes the full
+        underlying buffer's extent (used elsewhere for bounds-checking,
+        e.g. visit_TileLoadOp's producer-derived guard), not a tile shape,
+        and must never be unified against offsets_val (gating on shape
+        instead of tile_kind here was a real regression caught by the
+        existing test suite: x_ptr's buffer shape (300,) and a BLOCK_SIZE
+        offsets window of (64,) aren't broadcastable, but they were never
+        supposed to be unified in the first place).
+
+        This is still only a type-level fix -- no broadcast is actually
+        inserted/materialized here, unlike make_binop's
+        _align_binop_operands. The real per-element address math (and
+        thus the real broadcasting) is deferred entirely to whichever
+        TileLoadOp/TileStoreOp eventually reads through this pointer --
+        see visit_AddPtrOp/_trace_addptr_chain in msl_lowering.py."""
+        if ptr_val.type.tile_kind == "array":
+            result_shape = unify_shapes(ptr_val.type.shape, offsets_val.type.shape)
+        else:
+            result_shape = offsets_val.type.shape
         result_val = Value(
             name=self.new_ssa_name("%ptr"),
             type=TileType(
                 dtype=ptr_val.type.dtype,
-                shape=offsets_val.type.shape,
+                shape=result_shape,
                 memory_space=ptr_val.type.memory_space,
                 tile_kind=offsets_val.type.tile_kind,  # inherit from offsets, not ptr
             )
