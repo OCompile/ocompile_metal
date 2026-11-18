@@ -265,12 +265,6 @@ class IfOp(IRNode):
     def operands(self) -> List[Value]:
         return [self.condition]
 
-@dataclass
-class ExpandDimsOp(IRNode):
-    result: Value
-    source: Value
-    axis: int   # position in the shape tuple where the new size-1 axis goes
-
 # -----------------------------------------------------------------------------
 # 5. Helper functions
 # -----------------------------------------------------------------------------
