@@ -171,7 +171,16 @@ class MSLLowering:
 
     def visit_MakeRangeOp(self, op: MakeRangeOp):
         dst = self.define(op.result)
-        self.lines.append(f"int {dst} = thread_index_in_threadgroup + ({op.start});")
+        if op.result.type.tile_kind == "scalar":
+            self.lines.append(f"int {dst} = thread_index_in_threadgroup + ({op.start});")
+        else:
+            # This range's length doesn't match the kernel's own thread
+            # count (see make_range in compiler.py) -- no per-thread value
+            # means "the i-th element," so materialize a real local array.
+            n = op.end - op.start
+            self.lines.append(f"int {dst}[{n}];")
+            self.declared.add(dst)
+            self.lines.append(f"for (int i = 0; i < {n}; i++) {dst}[i] = i + ({op.start});")
 
     def visit_ExpandDimsOp(self, op: ExpandDimsOp):
         # Free -- inserting a size-1 axis doesn't change what expression to

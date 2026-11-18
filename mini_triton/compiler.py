@@ -300,10 +300,25 @@ class IRBuilder(ast.NodeVisitor):
         return result
 
     def make_range(self, start: int, end: int) -> Value:
-        """Build (and record) a MakeRangeOp."""
+        """Build (and record) a MakeRangeOp. tile_kind depends on whether
+        this range's length matches the kernel's own dispatched thread
+        count: when it does (e.g. vector_add's tl.arange(0, BLOCK_SIZE),
+        where BLOCK_SIZE IS the threadgroup size), each thread's own lane
+        number already correctly represents one element of the range --
+        tile_kind="scalar", lowered to thread_index_in_threadgroup. When it
+        doesn't (e.g. a BLOCK_SIZE_K-length range inside a kernel whose
+        threadgroup is sized BLOCK_SIZE_M*BLOCK_SIZE_N), there's no
+        per-thread value that means the i-th element -- it needs a real,
+        loop-materialized local array instead, same as any other
+        tile_kind="array" value in this IR."""
+        constexpr_values = {
+            name: v.constant_val for name, v in self.symbol_table.items() if v.is_constexpr
+        }
+        num_threads = infer_threads_per_threadgroup(constexpr_values)
+        tile_kind = "scalar" if (end - start) == num_threads else "array"
         result_val = Value(
             name=self.new_ssa_name("%range"),
-            type=TileType(dtype="int32", shape=(end - start,)),
+            type=TileType(dtype="int32", shape=(end - start,), tile_kind=tile_kind),
         )
         self.ir_nodes.append(MakeRangeOp(result=result_val, start=start, end=end))
         return result_val
