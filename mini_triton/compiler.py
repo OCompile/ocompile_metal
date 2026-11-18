@@ -8,7 +8,7 @@ from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.ir import (
     TileType, Value, IRNode,
     MakeRangeOp, AddPtrOp, ProgramIdOp, NumProgramsOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
-    ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp
+    ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp, ExpandDimsOp, BroadcastOp
 )
 
 from mini_triton.ir import unify_shapes
@@ -226,18 +226,69 @@ class IRBuilder(ast.NodeVisitor):
                 f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
                 f"— dtype promotion not yet implemented"
             )
-        if lhs.type.tile_kind != rhs.type.tile_kind:
-            raise NotImplementedError(
-                f"tile_kind mismatch: {lhs.type.tile_kind} vs {rhs.type.tile_kind} "
-                f"— combining a flattened scalar with a materialized local array isn't supported"
-            )
-        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        lhs, rhs, result_shape = self._align_binop_operands(lhs, rhs)
         result_type = TileType(
             dtype=lhs.type.dtype, shape=result_shape,
             memory_space=lhs.type.memory_space, tile_kind=lhs.type.tile_kind,
         )
         result_val = Value(name=self.new_ssa_name(f"%{name_hint}"), type=result_type)
         self.ir_nodes.append(TileBinOp(result=result_val, lhs=lhs, rhs=rhs, op=op_symbol))
+        return result_val
+
+    def _align_binop_operands(self, lhs: Value, rhs: Value) -> tuple[Value, Value, tuple]:
+        """Shared by make_binop/make_compare. First resolves a tile_kind
+        mismatch exactly as before (_broadcast_mismatched_kind -- gated on
+        tile_kind, not shape, per the regression that shipped with
+        BroadcastOp). Once both operands share a tile_kind, a SECOND,
+        independent broadcast may still be needed: two operands that are
+        BOTH already tile_kind="array" can still have different shapes
+        that unify_shapes says broadcast together (e.g. offs_m[:,None] < M
+        -> mask_m shape (BM,1) and offs_k[None,:] < K -> mask_k shape
+        (1,BK), combined via mask_m & mask_k into (BM,BK)) --
+        unify_shapes computes the right result shape but never stretches
+        the operand VALUES themselves. This step does that: broadcast
+        whichever array operand's shape doesn't already equal the unified
+        result shape. A tile_kind="scalar" operand is never subject to
+        this second check -- its own shape is bookkeeping, not a real
+        array shape, so shape (in)equality is meaningless for it (same
+        reasoning as _broadcast_mismatched_kind)."""
+        if lhs.type.tile_kind != rhs.type.tile_kind:
+            lhs, rhs = self._broadcast_mismatched_kind(lhs, rhs)
+        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        if lhs.type.tile_kind == "array" and lhs.type.shape != result_shape:
+            lhs = self.make_broadcast(lhs, result_shape)
+        if rhs.type.tile_kind == "array" and rhs.type.shape != result_shape:
+            rhs = self.make_broadcast(rhs, result_shape)
+        return lhs, rhs, result_shape
+
+    def _broadcast_mismatched_kind(self, lhs: Value, rhs: Value) -> tuple[Value, Value]:
+        """lhs/rhs have different tile_kind -- broadcast whichever one is
+        still "scalar" up to the "array" one's own shape via make_broadcast.
+        NOT based on shape equality: a tile_kind="scalar" value (e.g.
+        offs_n from tl.arange(0, BLOCK_N) where BLOCK_N == the dispatched
+        thread count) can legitimately carry a non-trivial shape already
+        (that's bookkeeping for "one value per thread, BLOCK_N threads,"
+        not "a materialized array one thread can index into") -- gating on
+        tile_kind, not shape, is what keeps that case from being mistaken
+        for an already-broadcast array."""
+        if lhs.type.tile_kind == "array":
+            return lhs, self.make_broadcast(rhs, lhs.type.shape)
+        return self.make_broadcast(lhs, rhs.type.shape), rhs
+
+    def make_broadcast(self, val: Value, target_shape: tuple) -> Value:
+        """Build (and record) a BroadcastOp. Only ever called on the
+        "scalar" side of a tile_kind mismatch (see
+        _broadcast_mismatched_kind) -- always builds a real op, no
+        shape-equality short-circuit, since a scalar's own shape is never a
+        meaningful signal here."""
+        result_val = Value(
+            name=self.new_ssa_name("%bcast"),
+            type=TileType(
+                dtype=val.type.dtype, shape=target_shape,
+                memory_space=val.type.memory_space, tile_kind="array",
+            ),
+        )
+        self.ir_nodes.append(BroadcastOp(result=result_val, source=val, target_shape=target_shape))
         return result_val
 
     def make_compare(self, op_symbol: str, lhs: Value, rhs: Value) -> Value:
@@ -247,12 +298,7 @@ class IRBuilder(ast.NodeVisitor):
                 f"dtype mismatch: {lhs.type.dtype} vs {rhs.type.dtype} "
                 f"— dtype promotion not yet implemented"
             )
-        if lhs.type.tile_kind != rhs.type.tile_kind:
-            raise NotImplementedError(
-                f"tile_kind mismatch: {lhs.type.tile_kind} vs {rhs.type.tile_kind} "
-                f"— combining a flattened scalar with a materialized local array isn't supported"
-            )
-        result_shape = unify_shapes(lhs.type.shape, rhs.type.shape)
+        lhs, rhs, result_shape = self._align_binop_operands(lhs, rhs)
         result_type = TileType(
             dtype="bool", shape=result_shape,
             memory_space=lhs.type.memory_space, tile_kind=lhs.type.tile_kind,
@@ -300,10 +346,25 @@ class IRBuilder(ast.NodeVisitor):
         return result
 
     def make_range(self, start: int, end: int) -> Value:
-        """Build (and record) a MakeRangeOp."""
+        """Build (and record) a MakeRangeOp. tile_kind depends on whether
+        this range's length matches the kernel's own dispatched thread
+        count: when it does (e.g. vector_add's tl.arange(0, BLOCK_SIZE),
+        where BLOCK_SIZE IS the threadgroup size), each thread's own lane
+        number already correctly represents one element of the range --
+        tile_kind="scalar", lowered to thread_index_in_threadgroup. When it
+        doesn't (e.g. a BLOCK_SIZE_K-length range inside a kernel whose
+        threadgroup is sized BLOCK_SIZE_M*BLOCK_SIZE_N), there's no
+        per-thread value that means the i-th element -- it needs a real,
+        loop-materialized local array instead, same as any other
+        tile_kind="array" value in this IR."""
+        constexpr_values = {
+            name: v.constant_val for name, v in self.symbol_table.items() if v.is_constexpr
+        }
+        num_threads = infer_threads_per_threadgroup(constexpr_values)
+        tile_kind = "scalar" if (end - start) == num_threads else "array"
         result_val = Value(
             name=self.new_ssa_name("%range"),
-            type=TileType(dtype="int32", shape=(end - start,)),
+            type=TileType(dtype="int32", shape=(end - start,), tile_kind=tile_kind),
         )
         self.ir_nodes.append(MakeRangeOp(result=result_val, start=start, end=end))
         return result_val
@@ -351,6 +412,44 @@ class IRBuilder(ast.NodeVisitor):
         )
         op = TileSliceViewOp(result=result_val, source=base_val, offsets=offsets, slice_shape=list(extents))
         self.ir_nodes.append(op)
+        return result_val
+
+    def make_expand_dims(self, base_val: Value, axis: int) -> Value:
+        """Build (and record) an ExpandDimsOp -- codegen is free, the
+        underlying expression never changes, only the type's logical shape.
+        tile_kind is deliberately left as base_val's own (not promoted to
+        "array") -- nothing is materialized by this op alone; that only
+        happens once a later op actually broadcasts the new axis against
+        something bigger.
+
+        The inserted axis gets an explicit stride of 0 -- it has no real
+        backing in memory (visit_ExpandDimsOp's codegen is just an alias
+        to base_val's own lowered name, no second dimension is ever
+        declared), so a real stride here would claim storage that doesn't
+        exist. Without this, TileType.__post_init__ would silently
+        synthesize ordinary contiguous strides for the new shape, which is
+        exactly the bug a real kernel hit: downstream per-axis indexing
+        (visit_TileBinOp/visit_BroadcastOp) trusted that stride to mean
+        "there's a real dimension here to subscript into" and generated
+        invalid double-subscripting into what's actually still a 1D array.
+        base_val's own strides carry through unchanged on every other
+        axis -- same reasoning, this op doesn't change the source's real
+        layout at all."""
+        shape = list(base_val.type.shape) or [1]
+        shape.insert(axis, 1)
+        strides = list(base_val.type.strides) or [0]
+        strides.insert(axis, 0)
+        result_val = Value(
+            name=self.new_ssa_name("%expand"),
+            type=TileType(
+                dtype=base_val.type.dtype,
+                shape=tuple(shape),
+                strides=tuple(strides),
+                memory_space=base_val.type.memory_space,
+                tile_kind=base_val.type.tile_kind,
+            ),
+        )
+        self.ir_nodes.append(ExpandDimsOp(result=result_val, source=base_val, axis=axis))
         return result_val
 
     def make_store(self, ptr_val: Value, value_val: Value, mask_val: Value | None = None) -> None:
@@ -728,6 +827,15 @@ class IRBuilder(ast.NodeVisitor):
         base_val = self.visit(node.value)
         dims = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
 
+        if base_val.type.memory_space != "device":
+            # Indexing a register value isn't memory slicing -- there's no
+            # address to compute an offset against, so this can only mean a
+            # broadcast reshape (x[:, None] / x[None, :]), not a sub-view of
+            # memory. Routed separately rather than through the
+            # offsets/extents/strides loop below, which assumes a real
+            # pointer base throughout.
+            return self._visit_register_subscript(base_val, dims)
+
         offsets: list[int | Value] = []
         extents: list[int] = []
         strides: list[int] = []
@@ -795,6 +903,23 @@ class IRBuilder(ast.NodeVisitor):
             )
 
         return self.make_slice(base_val, offsets, extents, strides)
+
+    def _visit_register_subscript(self, base_val: Value, dims: list) -> Value:
+        """x[:, None] / x[None, :] on a register value -- the only
+        broadcast-reshape pattern supported today. Rejects anything fancier
+        (stepped slices, partial ranges) rather than guessing, matching this
+        compiler's general preference for raising over silently assuming."""
+        none_positions = [i for i, d in enumerate(dims) if isinstance(d, ast.Constant) and d.value is None]
+        if len(dims) != 2 or len(none_positions) != 1:
+            raise NotImplementedError(
+                "Register-value indexing only supports the `[:, None]` / `[None, :]` "
+                "broadcast pattern today."
+            )
+        axis = none_positions[0]
+        other = dims[1 - axis]
+        if not (isinstance(other, ast.Slice) and other.lower is None and other.upper is None and other.step is None):
+            raise NotImplementedError("Expected a bare ':' alongside None for a register-value broadcast.")
+        return self.make_expand_dims(base_val, axis)
 
 
 class MSLVisitor(ast.NodeVisitor):

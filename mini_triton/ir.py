@@ -163,6 +163,34 @@ class TileSliceViewOp(IRNode):
     slice_shape: Tuple[int, ...]
 
 @dataclass
+class ExpandDimsOp(IRNode):
+    """x[:, None] / x[None, :] on a register value (not a pointer) -- a
+    broadcast reshape, not memory slicing. Inserts a size-1 axis into
+    source's logical shape at `axis`; codegen is free since the underlying
+    expression never changes, only its shape (consumed later by whatever
+    broadcasts it against another operand)."""
+    result: Value
+    source: Value
+    axis: int
+
+@dataclass
+class BroadcastOp(IRNode):
+    """Stretches source (shape must broadcast against target_shape per
+    unify_shapes) up to target_shape -- inserted automatically by
+    make_binop/make_compare (via _align_binop_operands) when their
+    operands' shapes don't already match, so TileBinOp itself never has
+    to handle mismatched shapes. Fires in two cases: a tile_kind="scalar"
+    operand paired with a tile_kind="array" one (source has no real shape
+    of its own, read as a bare expression at every position), and two
+    already tile_kind="array" operands whose shapes differ but still
+    unify (e.g. (BM,1) and (1,BK) combining into (BM,BK) -- source is
+    indexed per-axis, real index where it already matches target, 0 where
+    it's being stretched from size 1)."""
+    result: Value
+    source: Value
+    target_shape: Tuple[int, ...]
+
+@dataclass
 class TileLoadOp(IRNode):
     result: Value         # Loaded tensor SSA value
     ptr: Value            # Source pointer SSA value
@@ -253,7 +281,6 @@ class IfOp(IRNode):
     @property
     def operands(self) -> List[Value]:
         return [self.condition]
-
 
 # -----------------------------------------------------------------------------
 # 5. Helper functions
