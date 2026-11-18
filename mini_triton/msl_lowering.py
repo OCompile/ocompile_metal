@@ -373,6 +373,7 @@ class MSLLowering:
             return
         shape = op.result.type.shape
         dims = "".join(f"[{d}]" for d in shape)
+        other_expr = self.lookup(op.other) if op.other is not None else "0.0f"
 
         # Two addressing strategies, chosen by how op.ptr was built:
         root, offset_chain = self._trace_addptr_chain(op.ptr)
@@ -387,8 +388,8 @@ class MSLLowering:
             # array operand. No automatic bounds-check exists for this path
             # (unlike the TileSliceViewOp case below) -- there's no slice
             # shape to derive one from, so an out-of-bounds read here is a
-            # real risk unless the kernel supplies its own mask= (not yet
-            # consumed below -- that's the next piece of work, not this one).
+            # real risk unless the kernel supplies its own mask= (see
+            # mask_at/guard below, which now reads it).
             base_expr = self.lookup(root)
             bounds = None
 
@@ -424,11 +425,31 @@ class MSLLowering:
                 offset_expr = " + ".join(f"{idx}*{stride}" for idx, stride in zip(index_names, strides))
                 return f"*({ptr} + {offset_expr})"
 
-        def guard(index_names):
-            if bounds is None:
+        def mask_at(index_names):
+            # op.mask is itself an array-shaped boolean value (e.g. mask_a
+            # from offs_m[:,None] < M & ...) -- read it per-element the same
+            # way an AddPtrOp hop's offsets array is read, via
+            # _broadcast_subscript, rather than a plain self.lookup() (which
+            # would only be correct for a genuinely scalar mask).
+            if op.mask is None:
                 return None
-            terms = [f"({off} + {i}) < {extent}" for (off, extent), i in zip(bounds, index_names)]
-            return " && ".join(terms)
+            sub = self._broadcast_subscript(op.mask, shape, index_names)
+            return f"{self.lookup(op.mask)}{sub}"
+
+        def guard(index_names):
+            # Two independent sources of a per-element condition, combined
+            # when both are present: the auto-derived slice bounds-check
+            # (bounds, existing), and an explicit kernel-supplied mask= (new).
+            # Neither, either, or both may apply to a given load.
+            terms = []
+            if bounds is not None:
+                terms.append(
+                    " && ".join(f"({off} + {i}) < {extent}" for (off, extent), i in zip(bounds, index_names))
+                )
+            mask_expr = mask_at(index_names)
+            if mask_expr is not None:
+                terms.append(mask_expr)
+            return " && ".join(terms) if terms else None
 
         if len(shape) == 2 and id(op.result) in self.dot_operand_ids:
             # Cooperative fill: the whole threadgroup fills ONE shared copy
@@ -447,7 +468,7 @@ class MSLLowering:
             total = shape[0] * shape[1]
             cond = guard(["r", "c"])
             access = access_at(["r", "c"])
-            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            assign = access if cond is None else f"({cond}) ? {access} : {other_expr}"
             self.lines.append(f"for (int lin = thread_index_in_threadgroup; lin < {total}; lin += {num_threads}) {{")
             self.lines.append(f"    int r = lin / {shape[1]};")
             self.lines.append(f"    int c = lin % {shape[1]};")
@@ -462,12 +483,12 @@ class MSLLowering:
         if len(shape) == 1:
             cond = guard(["i0"])
             access = access_at(["i0"])
-            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            assign = access if cond is None else f"({cond}) ? {access} : {other_expr}"
             self.lines.append(f"for (int i0 = 0; i0 < {shape[0]}; i0++) {dst}[i0] = {assign};")
         elif len(shape) == 2:
             cond = guard(["i0", "i1"])
             access = access_at(["i0", "i1"])
-            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            assign = access if cond is None else f"({cond}) ? {access} : {other_expr}"
             self.lines.append(
                 f"for (int i0 = 0; i0 < {shape[0]}; i0++) for (int i1 = 0; i1 < {shape[1]}; i1++) "
                 f"{dst}[i0][i1] = {assign};"
