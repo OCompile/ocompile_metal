@@ -36,6 +36,7 @@ class MSLLowering:
         self.uses_reduction = False
         self.reduce_result_ids: set = set()
         self.store_target_id = None
+        self._store_target_value = None
         self._flatten_shapes: list[tuple[int, int]] = []
         self.producers: dict = {}
         self.dot_operand_ids: set = set()
@@ -45,6 +46,7 @@ class MSLLowering:
             for node in walk_ops(ir_nodes):
                 if isinstance(node, TileStoreOp):
                     self.store_target_id = id(node.ptr)
+                    self._store_target_value = node.ptr
                 elif isinstance(node, DotOp):
                     # Known ahead of visiting -- visit_TileLoadOp needs to
                     # know whether ITS OWN result will later feed a DotOp
@@ -53,17 +55,25 @@ class MSLLowering:
                     # copy), which a single forward pass can't tell it.
                     self.dot_operand_ids.add(id(node.lhs))
                     self.dot_operand_ids.add(id(node.rhs))
-            if self.store_target_id is not None:
-                # Prime local_row/local_col from the store target's own shape --
-                # not from whether a DotOp happens to exist (that was the #31-tier
-                # bug: a kernel with a 2D sliced store target but no DotOp, e.g.
-                # softmax, would never get primed and crash in flatten_index below).
-                # This runs at the top level, before any loop body is visited, so
-                # the declaration is always in scope regardless of where in the
-                # kernel the store target textually sits.
-                producer = self.producers.get(self.store_target_id)
-                if isinstance(producer, TileSliceViewOp) and len(producer.slice_shape) == 2:
-                    self.flatten_index(tuple(producer.slice_shape))
+            if self._store_target_value is not None and len(self._store_target_value.type.shape) == 2:
+                # Prime local_row/local_col from the store target's own shape
+                # alone -- not from whether a DotOp happens to exist (that was
+                # the #31-tier bug: a kernel with a 2D sliced store target but
+                # no DotOp, e.g. softmax, would never get primed and crash in
+                # flatten_index below), and not from HOW the store pointer was
+                # built (TileSliceViewOp vs. an AddPtrOp chain -- gating on
+                # isinstance(producer, TileSliceViewOp) here was itself a real
+                # bug: a kernel storing through an AddPtrOp chain with a DotOp
+                # feeding the same (BM,BN) shape would have its first
+                # flatten_index call come from visit_DotOp instead, trapping
+                # local_row/local_col's declaration inside the k-loop's own
+                # nested block -- undeclared-identifier by the time
+                # visit_TileStoreOp reuses the memoized names after the loop
+                # closes). This runs at the top level, before any loop body is
+                # visited, so the declaration is always in scope regardless of
+                # where in the kernel the store target textually sits, or how
+                # its pointer was constructed.
+                self.flatten_index(self._store_target_value.type.shape)
 
     @contextmanager
     def _nested_block(self):
