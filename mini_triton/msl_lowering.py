@@ -358,6 +358,70 @@ class MSLLowering:
         fn = {"exp": "exp"}[op.kind]
         self.assign(dst, dtype, f"{fn}({operand})")
 
+    def _resolve_pointer_addressing(self, ptr_value: Value, shape: tuple):
+        """Returns (address_at, bounds), shared by visit_TileLoadOp (which
+        calls address_at in a real (i0,i1) loop) and visit_TileStoreOp's
+        AddPtrOp-chain case (which calls it once, at flatten_index's
+        (local_row,local_col), since a store is always exactly one
+        thread's one element under the flatten model). address_at(index_names)
+        returns the bare ADDRESS expression for the element at those
+        indices (no dereference -- callers wrap it in *(...) themselves,
+        whether reading or writing); bounds, if not None, are the
+        (offset_expr, extent) pairs an auto-derived bounds-check guard
+        combines.
+
+        Two addressing strategies, chosen by how ptr_value was built:"""
+        root, offset_chain = self._trace_addptr_chain(ptr_value)
+        if offset_chain:
+            # Deferred pointer-arithmetic addressing (e.g.
+            # a_ptrs = A_ptr + offs_m[:,None]*stride_am + offs_k[None,:]*stride_ak):
+            # there's no single symbolic pointer to add an index*stride onto
+            # -- each hop's own offsets array already holds real per-element
+            # values (computed by ordinary TileBinOp/BroadcastOp earlier),
+            # so the address is just the base plus each one read at this
+            # same element, broadcast-subscripted exactly like any other
+            # array operand. No automatic bounds-check exists for this path
+            # (unlike the TileSliceViewOp case below) -- there's no slice
+            # shape to derive one from, so an out-of-bounds read/write here
+            # is a real risk unless the kernel supplies its own mask=.
+            base_expr = self.lookup(root)
+
+            def address_at(index_names):
+                terms = [base_expr]
+                for off_val in offset_chain:
+                    sub = self._broadcast_subscript(off_val, shape, index_names)
+                    terms.append(f"{self.lookup(off_val)}{sub}")
+                return " + ".join(terms)
+
+            return address_at, None
+
+        # Existing slice-based addressing: ptr_value is a single symbolic
+        # pointer (from visit_TileSliceViewOp), strides on ITS OWN type
+        # describe how to walk within it.
+        ptr = self.lookup(ptr_value)
+        strides = ptr_value.type.strides
+
+        # If ptr_value is a slice of a tensor with a known full shape,
+        # bounds-check each element automatically against that shape -- no
+        # mask=/other= needed from the kernel author for this case. Only
+        # looks one hop back (the slice's own producer), not the full
+        # trace_to_root chain -- sufficient for a direct A_ptr[...]-style
+        # slice, not for a slice-of-a-slice.
+        producer = self.producers.get(id(ptr_value))
+        bounds = None
+        if isinstance(producer, TileSliceViewOp):
+            base_shape = producer.source.type.shape
+            bounds = [
+                (str(off) if isinstance(off, int) else self.lookup(off), extent)
+                for off, extent in zip(producer.offsets, base_shape)
+            ]
+
+        def address_at(index_names):
+            offset_expr = " + ".join(f"{idx}*{stride}" for idx, stride in zip(index_names, strides))
+            return f"{ptr} + {offset_expr}"
+
+        return address_at, bounds
+
     def visit_TileLoadOp(self, op: TileLoadOp):
         dst = self.define(op.result)
         dtype = op.result.type.msl_dtype
@@ -375,55 +439,10 @@ class MSLLowering:
         dims = "".join(f"[{d}]" for d in shape)
         other_expr = self.lookup(op.other) if op.other is not None else "0.0f"
 
-        # Two addressing strategies, chosen by how op.ptr was built:
-        root, offset_chain = self._trace_addptr_chain(op.ptr)
-        if offset_chain:
-            # Deferred pointer-arithmetic addressing (e.g.
-            # a_ptrs = A_ptr + offs_m[:,None]*stride_am + offs_k[None,:]*stride_ak):
-            # there's no single symbolic pointer to add an index*stride onto
-            # -- each hop's own offsets array already holds real per-element
-            # values (computed by ordinary TileBinOp/BroadcastOp earlier),
-            # so the address is just the base plus each one read at this
-            # same element, broadcast-subscripted exactly like any other
-            # array operand. No automatic bounds-check exists for this path
-            # (unlike the TileSliceViewOp case below) -- there's no slice
-            # shape to derive one from, so an out-of-bounds read here is a
-            # real risk unless the kernel supplies its own mask= (see
-            # mask_at/guard below, which now reads it).
-            base_expr = self.lookup(root)
-            bounds = None
+        address_at, bounds = self._resolve_pointer_addressing(op.ptr, shape)
 
-            def access_at(index_names):
-                terms = [base_expr]
-                for off_val in offset_chain:
-                    sub = self._broadcast_subscript(off_val, shape, index_names)
-                    terms.append(f"{self.lookup(off_val)}{sub}")
-                return f"*({' + '.join(terms)})"
-        else:
-            # Existing slice-based addressing: op.ptr is a single symbolic
-            # pointer (from visit_TileSliceViewOp), strides on ITS OWN type
-            # describe how to walk within it.
-            ptr = self.lookup(op.ptr)
-            strides = op.ptr.type.strides
-
-            # If op.ptr is a slice of a tensor with a known full shape,
-            # bounds-check each element automatically against that shape --
-            # no mask=/other= needed from the kernel author for this case.
-            # Only looks one hop back (the slice's own producer), not the
-            # full trace_to_root chain -- sufficient for a direct
-            # A_ptr[...]-style slice, not for a slice-of-a-slice.
-            producer = self.producers.get(id(op.ptr))
-            bounds = None
-            if isinstance(producer, TileSliceViewOp):
-                base_shape = producer.source.type.shape
-                bounds = [
-                    (str(off) if isinstance(off, int) else self.lookup(off), extent)
-                    for off, extent in zip(producer.offsets, base_shape)
-                ]
-
-            def access_at(index_names):
-                offset_expr = " + ".join(f"{idx}*{stride}" for idx, stride in zip(index_names, strides))
-                return f"*({ptr} + {offset_expr})"
+        def access_at(index_names):
+            return f"*({address_at(index_names)})"
 
         def mask_at(index_names):
             # op.mask is itself an array-shaped boolean value (e.g. mask_a
