@@ -619,16 +619,51 @@ class MSLLowering:
         self.lines.append(f"auto {dst} = {base} + ({offset_expr});")
 
     def visit_TileStoreOp(self, op: TileStoreOp):
-        ptr = self.lookup(op.ptr)
+        _, offset_chain = self._trace_addptr_chain(op.ptr)
+        if not offset_chain:
+            # op.ptr is either a plain scalar pointer, or a
+            # TileSliceViewOp-derived address that ALREADY resolved to
+            # this thread's single element via its own is_store_target
+            # injection (see visit_TileSliceViewOp) -- either way,
+            # self.lookup(op.ptr) is already a complete, correct address.
+            # Unchanged from before this method gained the AddPtrOp-chain
+            # branch below.
+            ptr = self.lookup(op.ptr)
+            val = self.lookup(op.value)
+            store_stmt = f"*({ptr}) = {val};"
+            if op.mask is not None:
+                mask_expr = self.lookup(op.mask)
+                store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
+            if id(op.value) in self.reduce_result_ids:
+                self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
+            else:
+                self.lines.append(store_stmt)
+            return
+
+        # op.ptr is an AddPtrOp chain (e.g.
+        # c_ptrs = C_ptr + offs_m[:,None]*stride_cm + offs_n[None,:]*stride_cn)
+        # -- deferred, never resolved to a single address (visit_AddPtrOp's
+        # array case is free, same as ExpandDimsOp/TileSliceViewOp defer
+        # their own real work). Under the flatten model a store is always
+        # exactly "this one thread's single element," never a loop over
+        # the whole tile -- resolve via flatten_index's
+        # (local_row, local_col) instead of a real (i0, i1) loop, reusing
+        # the exact same address/mask-subscripting machinery
+        # visit_TileLoadOp uses, just called once instead of in a loop.
+        shape = op.ptr.type.shape
+        if len(shape) != 2:
+            raise NotImplementedError(
+                f"visit_TileStoreOp's AddPtrOp-chain path only handles 2D targets, got {shape}"
+            )
+        local_row, local_col = self.flatten_index(shape)
+        address_at, _ = self._resolve_pointer_addressing(op.ptr, shape)
         val = self.lookup(op.value)
-        store_stmt = f"*({ptr}) = {val};"
+        store_stmt = f"*({address_at([local_row, local_col])}) = {val};"
         if op.mask is not None:
-            mask_expr = self.lookup(op.mask)
+            sub = self._broadcast_subscript(op.mask, shape, [local_row, local_col])
+            mask_expr = f"{self.lookup(op.mask)}{sub}"
             store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
-        if id(op.value) in self.reduce_result_ids:
-            self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
-        else:
-            self.lines.append(store_stmt)
+        self.lines.append(store_stmt)
 
 
 def generate_msl(
