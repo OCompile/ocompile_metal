@@ -8,6 +8,7 @@ from tests.test_compiler_reduce import reduce_kernel
 from tests.test_compiler_vectorsum import vector_sum_kernel
 from tests.test_compiler_softmax import softmax_kernel
 from tests.test_compiler_matmul_blocked import matmul_blocked
+from tests.test_compiler_matmul_ptr_arith import matmul_ptr_arith
 
 
 @dataclass
@@ -208,6 +209,46 @@ BENCH_CASES.extend(
                 ),
                 "kwargs": {
                     "M": M, "N": N, "K": K,
+                    "BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32,
+                },
+                "grid": lambda meta: (M // meta["BLOCK_SIZE_M"], N // meta["BLOCK_SIZE_N"]),
+                "ref_inputs": {"A": A.to("mps"), "B": B.to("mps")},
+            },
+            (N // 32) * M * K * 4 + (M // 32) * K * N * 4 + M * N * 4,
+            2 * M * N * K,
+            lambda refs: lambda: refs["A"] @ refs["B"],
+        ),
+    )
+)
+
+# 7. Matmul Pointer-Arithmetic Sweep -- same dims/BLOCK_SIZE as #6 for a
+# direct comparison: Triton-tutorial-style offs_m[:,None]*stride_am + ...
+# pointer arithmetic and explicit mask=/other= instead of matmul_blocked's
+# slice-based sugar. Correctness-wise this one DOES support non-divisible
+# M/N/K (via masking) -- kept divisible here anyway, purely so the two
+# kernels' numbers are comparable apples-to-apples.
+BENCH_CASES.extend(
+    _build_cases(
+        matmul_ptr_arith,
+        name="matmul_ptr_arith",
+        param_sweeps=[
+            (256, 128, 256),
+            (512, 256, 512),
+            (1024, 512, 1024),
+        ],
+        config_fn=lambda dims: (
+            (M := dims[0]) * (N := dims[1]) * (K := dims[2]),
+            lambda: {
+                "args": (
+                    (A := torch.randn(M, K, dtype=torch.float32)),
+                    (B := torch.randn(K, N, dtype=torch.float32)),
+                    (C := torch.zeros(M, N, dtype=torch.float32)),
+                ),
+                "kwargs": {
+                    "M": M, "N": N, "K": K,
+                    "stride_am": A.stride(0), "stride_ak": A.stride(1),
+                    "stride_bk": B.stride(0), "stride_bn": B.stride(1),
+                    "stride_cm": C.stride(0), "stride_cn": C.stride(1),
                     "BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32,
                 },
                 "grid": lambda meta: (M // meta["BLOCK_SIZE_M"], N // meta["BLOCK_SIZE_N"]),

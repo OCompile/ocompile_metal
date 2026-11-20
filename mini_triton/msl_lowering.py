@@ -36,6 +36,7 @@ class MSLLowering:
         self.uses_reduction = False
         self.reduce_result_ids: set = set()
         self.store_target_id = None
+        self._store_target_value = None
         self._flatten_shapes: list[tuple[int, int]] = []
         self.producers: dict = {}
         self.dot_operand_ids: set = set()
@@ -45,6 +46,7 @@ class MSLLowering:
             for node in walk_ops(ir_nodes):
                 if isinstance(node, TileStoreOp):
                     self.store_target_id = id(node.ptr)
+                    self._store_target_value = node.ptr
                 elif isinstance(node, DotOp):
                     # Known ahead of visiting -- visit_TileLoadOp needs to
                     # know whether ITS OWN result will later feed a DotOp
@@ -53,17 +55,25 @@ class MSLLowering:
                     # copy), which a single forward pass can't tell it.
                     self.dot_operand_ids.add(id(node.lhs))
                     self.dot_operand_ids.add(id(node.rhs))
-            if self.store_target_id is not None:
-                # Prime local_row/local_col from the store target's own shape --
-                # not from whether a DotOp happens to exist (that was the #31-tier
-                # bug: a kernel with a 2D sliced store target but no DotOp, e.g.
-                # softmax, would never get primed and crash in flatten_index below).
-                # This runs at the top level, before any loop body is visited, so
-                # the declaration is always in scope regardless of where in the
-                # kernel the store target textually sits.
-                producer = self.producers.get(self.store_target_id)
-                if isinstance(producer, TileSliceViewOp) and len(producer.slice_shape) == 2:
-                    self.flatten_index(tuple(producer.slice_shape))
+            if self._store_target_value is not None and len(self._store_target_value.type.shape) == 2:
+                # Prime local_row/local_col from the store target's own shape
+                # alone -- not from whether a DotOp happens to exist (that was
+                # the #31-tier bug: a kernel with a 2D sliced store target but
+                # no DotOp, e.g. softmax, would never get primed and crash in
+                # flatten_index below), and not from HOW the store pointer was
+                # built (TileSliceViewOp vs. an AddPtrOp chain -- gating on
+                # isinstance(producer, TileSliceViewOp) here was itself a real
+                # bug: a kernel storing through an AddPtrOp chain with a DotOp
+                # feeding the same (BM,BN) shape would have its first
+                # flatten_index call come from visit_DotOp instead, trapping
+                # local_row/local_col's declaration inside the k-loop's own
+                # nested block -- undeclared-identifier by the time
+                # visit_TileStoreOp reuses the memoized names after the loop
+                # closes). This runs at the top level, before any loop body is
+                # visited, so the declaration is always in scope regardless of
+                # where in the kernel the store target textually sits, or how
+                # its pointer was constructed.
+                self.flatten_index(self._store_target_value.type.shape)
 
     @contextmanager
     def _nested_block(self):
@@ -189,6 +199,19 @@ class MSLLowering:
         self.env[op.result.name] = self.lookup(op.source)
 
     def visit_AddPtrOp(self, op: AddPtrOp):
+        if op.offsets.type.tile_kind == "array":
+            # Deferred, like ExpandDimsOp/TileSliceViewOp: a register-array
+            # offsets value (e.g. offs_m[:,None]*stride_am) means there's no
+            # single address this op could represent -- the real address
+            # depends on which element is being read, which only the
+            # eventual TileLoadOp/TileStoreOp knows (see
+            # _trace_addptr_chain, which walks back through exactly this
+            # case). Nothing is registered in self.env on purpose: the only
+            # legitimate way to consume this result is by tracing through
+            # it, never by looking it up as a plain pointer expression --
+            # aliasing it to op.ptr's own name here would silently drop the
+            # offset and produce a plausible-looking but wrong address.
+            return
         dst = self.define(op.result)
         base = self.lookup(op.ptr)
         off = self.lookup(op.offsets)
@@ -196,6 +219,30 @@ class MSLLowering:
         # from the base expression, so this stays correct through any number
         # of AddPtrOp hops without tracking mutability as separate metadata.
         self.lines.append(f"auto {dst} = {base} + ({off});")
+
+    def _trace_addptr_chain(self, ptr_value: Value) -> tuple[Value, list[Value]]:
+        """Walks ptr_value backward through consecutive array-offsets
+        AddPtrOp producers (visit_AddPtrOp leaves these un-lowered -- see
+        above), collecting each hop's offsets operand. Stops at the first
+        producer that ISN'T an array-offsets AddPtrOp -- a plain kernel
+        argument (no producer at all), an already-lowered scalar-offset
+        AddPtrOp, or a TileSliceViewOp -- since every one of those lowers
+        eagerly and is always safely self.lookup()-able. Returns
+        (root_value, offsets) with offsets in root-to-leaf order (the
+        order they were textually added in the kernel), so pairing them
+        with the final result's own shape via _broadcast_subscript indexes
+        each one correctly regardless of which hop it came from."""
+        offsets = []
+        val = ptr_value
+        while True:
+            producer = self.producers.get(id(val))
+            if isinstance(producer, AddPtrOp) and producer.offsets.type.tile_kind == "array":
+                offsets.append(producer.offsets)
+                val = producer.ptr
+            else:
+                break
+        offsets.reverse()
+        return val, offsets
 
     def visit_TileBinOp(self, op: TileBinOp):
         dst = self.define(op.result)
@@ -227,47 +274,68 @@ class MSLLowering:
         if len(shape) == 1:
             n = shape[0]
             loop_vars = ["i0"]
-            lhs_sub = self._phantom_free_subscript(op.lhs, loop_vars)
-            rhs_sub = self._phantom_free_subscript(op.rhs, loop_vars)
+            lhs_sub = self._broadcast_subscript(op.lhs, shape, loop_vars)
+            rhs_sub = self._broadcast_subscript(op.rhs, shape, loop_vars)
             self.lines.append(f"for (int i0 = 0; i0 < {n}; i0++) {dst}[i0] = {lhs}{lhs_sub} {op.op} {rhs}{rhs_sub};")
         else:
             n0, n1 = shape
             loop_vars = ["i0", "i1"]
-            lhs_sub = self._phantom_free_subscript(op.lhs, loop_vars)
-            rhs_sub = self._phantom_free_subscript(op.rhs, loop_vars)
+            lhs_sub = self._broadcast_subscript(op.lhs, shape, loop_vars)
+            rhs_sub = self._broadcast_subscript(op.rhs, shape, loop_vars)
             self.lines.append(
                 f"for (int i0 = 0; i0 < {n0}; i0++) for (int i1 = 0; i1 < {n1}; i1++) "
                 f"{dst}[i0][i1] = {lhs}{lhs_sub} {op.op} {rhs}{rhs_sub};"
             )
 
-    def _phantom_free_subscript(self, value: Value, loop_vars: list[str]) -> str:
-        """Per-axis subscript string (e.g. "[i0][i1]") for a TileBinOp
-        array operand, once _align_binop_operands has guaranteed its shape
-        exactly matches the result's (so loop_vars line up one-to-one with
-        value's own axes, no padding needed). Skips any axis whose stride
-        is 0 -- an ExpandDimsOp-inserted axis that's never physically
-        materialized (see make_expand_dims in compiler.py and
-        visit_ExpandDimsOp above): there's no real array dimension there
-        to subscript into, so the bracket for it is omitted entirely
-        rather than emitted as `[0]` (which would wrongly assume a real,
-        if trivial, dimension exists)."""
-        return "".join(
-            f"[{loop_vars[axis]}]" for axis, stride in enumerate(value.type.strides) if stride != 0
-        )
+    def _broadcast_subscript(self, value: Value, target_shape: tuple, loop_vars: list[str]) -> str:
+        """Per-axis subscript string (e.g. "[i0][i1]") for reading `value`
+        as if broadcast up to target_shape, indexed by loop_vars (one name
+        per target axis). Shared by visit_TileBinOp (where value's shape
+        is already guaranteed to equal target_shape -- see
+        _align_binop_operands -- so this only ever needs to skip phantom
+        axes, never stretch), visit_BroadcastOp (where value may be
+        smaller-shaped and genuinely need stretching), and
+        visit_TileLoadOp's AddPtrOp-chain addressing (same rule again, for
+        offset arrays that were never pre-broadcast to the load's shape).
+
+        A tile_kind != "array" value isn't a real indexable C array at all
+        regardless of what its own `shape` says (that's pure bookkeeping,
+        see TileType.tile_kind's docstring in ir.py) -- read as a bare
+        expression, no subscript. A real tile_kind="array" value is
+        left-padded numpy-style against target_shape; each of its own
+        axes either already matches the corresponding (padded) target
+        axis -- indexed with that axis's real loop variable --, is size 1
+        and being stretched -- indexed with a literal 0 --, or has stride
+        0 -- an ExpandDimsOp-inserted axis never physically materialized
+        (see make_expand_dims in compiler.py), so the bracket for it is
+        omitted entirely rather than emitted as `[0]`, which would wrongly
+        assume a real, if trivial, dimension exists."""
+        if value.type.tile_kind != "array":
+            return ""
+        shape = value.type.shape
+        strides = value.type.strides
+        pad = len(target_shape) - len(shape)
+        idx = []
+        for axis, size in enumerate(shape):
+            target_axis = axis + pad
+            if strides[axis] == 0:
+                continue
+            if size == target_shape[target_axis]:
+                idx.append(loop_vars[target_axis])
+            elif size == 1:
+                idx.append("0")
+            else:
+                raise NotImplementedError(
+                    f"{value.name} axis {axis} (size {size}) doesn't broadcast "
+                    f"against target axis {target_axis} (size {target_shape[target_axis]})"
+                )
+        return "".join(f"[{i}]" for i in idx)
 
     def visit_BroadcastOp(self, op: BroadcastOp):
-        """Numpy-style per-axis broadcast of op.source up to op.target_shape,
-        capped at rank 2 (matching this file's existing 1D/2D convention).
-        A tile_kind != "array" source (the already-shipped scalar case,
-        e.g. m_start, or M/K constexprs) isn't a real indexable C array in
-        generated MSL regardless of what its own `shape` says -- that shape
-        is pure bookkeeping (see TileType.tile_kind's docstring in ir.py)
-        -- so it's read as a bare expression at every target position, no
-        indexing at all. A real tile_kind="array" source is left-padded
-        numpy-style against target_shape; each of its own axes either
-        already matches the corresponding (padded) target axis -- indexed
-        with that axis's real loop variable -- or is size 1 and being
-        stretched -- indexed with a literal 0."""
+        """Numpy-style broadcast of op.source up to op.target_shape, capped
+        at rank 2 (matching this file's existing 1D/2D convention) --
+        per-axis indexing itself is _broadcast_subscript, shared with
+        visit_TileBinOp/visit_TileLoadOp."""
         dst = self.define(op.result)
         src = self.lookup(op.source)
         dtype = op.result.type.msl_dtype
@@ -281,43 +349,16 @@ class MSLLowering:
         self.lines.append(f"{dtype} {dst}{dims};")
         self.declared.add(dst)
 
-        source_is_array = op.source.type.tile_kind == "array"
-        source_shape = op.source.type.shape if source_is_array else ()
-        source_strides = op.source.type.strides if source_is_array else ()
-        pad = len(target_shape) - len(source_shape)
-
-        def src_access(loop_vars: list[str]) -> str:
-            if not source_is_array:
-                return src
-            idx = []
-            for axis, size in enumerate(source_shape):
-                target_axis = axis + pad
-                if source_strides[axis] == 0:
-                    # A phantom axis (ExpandDimsOp-inserted, never
-                    # physically materialized) -- nothing to subscript
-                    # into, unlike the size==1 case below where a real
-                    # (if trivial) dimension genuinely exists in memory.
-                    continue
-                if size == target_shape[target_axis]:
-                    idx.append(loop_vars[target_axis])
-                elif size == 1:
-                    idx.append("0")
-                else:
-                    raise NotImplementedError(
-                        f"BroadcastOp source axis {axis} (size {size}) doesn't broadcast "
-                        f"against target axis {target_axis} (size {target_shape[target_axis]})"
-                    )
-            return src + "".join(f"[{i}]" for i in idx)
-
         if len(target_shape) == 1:
             n0 = target_shape[0]
-            self.lines.append(f"for (int i0 = 0; i0 < {n0}; i0++) {dst}[i0] = {src_access(['i0'])};")
+            sub = self._broadcast_subscript(op.source, target_shape, ["i0"])
+            self.lines.append(f"for (int i0 = 0; i0 < {n0}; i0++) {dst}[i0] = {src}{sub};")
         else:
             n0, n1 = target_shape
-            access = src_access(["i0", "i1"])
+            sub = self._broadcast_subscript(op.source, target_shape, ["i0", "i1"])
             self.lines.append(
                 f"for (int i0 = 0; i0 < {n0}; i0++) for (int i1 = 0; i1 < {n1}; i1++) "
-                f"{dst}[i0][i1] = {access};"
+                f"{dst}[i0][i1] = {src}{sub};"
             )
 
     def visit_UnaryOp(self, op: UnaryOp):
@@ -327,30 +368,56 @@ class MSLLowering:
         fn = {"exp": "exp"}[op.kind]
         self.assign(dst, dtype, f"{fn}({operand})")
 
-    def visit_TileLoadOp(self, op: TileLoadOp):
-        dst = self.define(op.result)
-        ptr = self.lookup(op.ptr)
-        dtype = op.result.type.msl_dtype
+    def _resolve_pointer_addressing(self, ptr_value: Value, shape: tuple):
+        """Returns (address_at, bounds), shared by visit_TileLoadOp (which
+        calls address_at in a real (i0,i1) loop) and visit_TileStoreOp's
+        AddPtrOp-chain case (which calls it once, at flatten_index's
+        (local_row,local_col), since a store is always exactly one
+        thread's one element under the flatten model). address_at(index_names)
+        returns the bare ADDRESS expression for the element at those
+        indices (no dereference -- callers wrap it in *(...) themselves,
+        whether reading or writing); bounds, if not None, are the
+        (offset_expr, extent) pairs an auto-derived bounds-check guard
+        combines.
 
-        if op.result.type.tile_kind == "scalar":
-            if op.mask is None:
-                self.assign(dst, dtype, f"*({ptr})")
-            else:
-                mask_expr = self.lookup(op.mask)
-                other_expr = self.lookup(op.other) if op.other is not None else "0.0f"
-                self.assign(dst, dtype, f"({mask_expr} ? (*({ptr})) : {other_expr})")
-            return
-        shape = op.result.type.shape
-        strides = op.ptr.type.strides
-        dims = "".join(f"[{d}]" for d in shape)
+        Two addressing strategies, chosen by how ptr_value was built:"""
+        root, offset_chain = self._trace_addptr_chain(ptr_value)
+        if offset_chain:
+            # Deferred pointer-arithmetic addressing (e.g.
+            # a_ptrs = A_ptr + offs_m[:,None]*stride_am + offs_k[None,:]*stride_ak):
+            # there's no single symbolic pointer to add an index*stride onto
+            # -- each hop's own offsets array already holds real per-element
+            # values (computed by ordinary TileBinOp/BroadcastOp earlier),
+            # so the address is just the base plus each one read at this
+            # same element, broadcast-subscripted exactly like any other
+            # array operand. No automatic bounds-check exists for this path
+            # (unlike the TileSliceViewOp case below) -- there's no slice
+            # shape to derive one from, so an out-of-bounds read/write here
+            # is a real risk unless the kernel supplies its own mask=.
+            base_expr = self.lookup(root)
 
-        # If op.ptr is a slice of a tensor with a known full shape, bounds-
-        # check each element automatically against that shape -- no mask=/
-        # other= needed from the kernel author for this case. Only looks one
-        # hop back (the slice's own producer), not the full trace_to_root
-        # chain -- sufficient for a direct A_ptr[...]-style slice, not for a
-        # slice-of-a-slice.
-        producer = self.producers.get(id(op.ptr))
+            def address_at(index_names):
+                terms = [base_expr]
+                for off_val in offset_chain:
+                    sub = self._broadcast_subscript(off_val, shape, index_names)
+                    terms.append(f"{self.lookup(off_val)}{sub}")
+                return " + ".join(terms)
+
+            return address_at, None
+
+        # Existing slice-based addressing: ptr_value is a single symbolic
+        # pointer (from visit_TileSliceViewOp), strides on ITS OWN type
+        # describe how to walk within it.
+        ptr = self.lookup(ptr_value)
+        strides = ptr_value.type.strides
+
+        # If ptr_value is a slice of a tensor with a known full shape,
+        # bounds-check each element automatically against that shape -- no
+        # mask=/other= needed from the kernel author for this case. Only
+        # looks one hop back (the slice's own producer), not the full
+        # trace_to_root chain -- sufficient for a direct A_ptr[...]-style
+        # slice, not for a slice-of-a-slice.
+        producer = self.producers.get(id(ptr_value))
         bounds = None
         if isinstance(producer, TileSliceViewOp):
             base_shape = producer.source.type.shape
@@ -359,11 +426,59 @@ class MSLLowering:
                 for off, extent in zip(producer.offsets, base_shape)
             ]
 
-        def guard(index_names):
-            if bounds is None:
+        def address_at(index_names):
+            offset_expr = " + ".join(f"{idx}*{stride}" for idx, stride in zip(index_names, strides))
+            return f"{ptr} + {offset_expr}"
+
+        return address_at, bounds
+
+    def visit_TileLoadOp(self, op: TileLoadOp):
+        dst = self.define(op.result)
+        dtype = op.result.type.msl_dtype
+
+        if op.result.type.tile_kind == "scalar":
+            ptr = self.lookup(op.ptr)
+            if op.mask is None:
+                self.assign(dst, dtype, f"*({ptr})")
+            else:
+                mask_expr = self.lookup(op.mask)
+                other_expr = self.lookup(op.other) if op.other is not None else "0.0f"
+                self.assign(dst, dtype, f"({mask_expr} ? (*({ptr})) : {other_expr})")
+            return
+        shape = op.result.type.shape
+        dims = "".join(f"[{d}]" for d in shape)
+        other_expr = self.lookup(op.other) if op.other is not None else "0.0f"
+
+        address_at, bounds = self._resolve_pointer_addressing(op.ptr, shape)
+
+        def access_at(index_names):
+            return f"*({address_at(index_names)})"
+
+        def mask_at(index_names):
+            # op.mask is itself an array-shaped boolean value (e.g. mask_a
+            # from offs_m[:,None] < M & ...) -- read it per-element the same
+            # way an AddPtrOp hop's offsets array is read, via
+            # _broadcast_subscript, rather than a plain self.lookup() (which
+            # would only be correct for a genuinely scalar mask).
+            if op.mask is None:
                 return None
-            terms = [f"({off} + {i}) < {extent}" for (off, extent), i in zip(bounds, index_names)]
-            return " && ".join(terms)
+            sub = self._broadcast_subscript(op.mask, shape, index_names)
+            return f"{self.lookup(op.mask)}{sub}"
+
+        def guard(index_names):
+            # Two independent sources of a per-element condition, combined
+            # when both are present: the auto-derived slice bounds-check
+            # (bounds, existing), and an explicit kernel-supplied mask= (new).
+            # Neither, either, or both may apply to a given load.
+            terms = []
+            if bounds is not None:
+                terms.append(
+                    " && ".join(f"({off} + {i}) < {extent}" for (off, extent), i in zip(bounds, index_names))
+                )
+            mask_expr = mask_at(index_names)
+            if mask_expr is not None:
+                terms.append(mask_expr)
+            return " && ".join(terms) if terms else None
 
         if len(shape) == 2 and id(op.result) in self.dot_operand_ids:
             # Cooperative fill: the whole threadgroup fills ONE shared copy
@@ -381,8 +496,8 @@ class MSLLowering:
             num_threads = infer_threads_per_threadgroup(self.constexpr_values)
             total = shape[0] * shape[1]
             cond = guard(["r", "c"])
-            access = f"*({ptr} + r*{strides[0]} + c*{strides[1]})"
-            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            access = access_at(["r", "c"])
+            assign = access if cond is None else f"({cond}) ? {access} : {other_expr}"
             self.lines.append(f"for (int lin = thread_index_in_threadgroup; lin < {total}; lin += {num_threads}) {{")
             self.lines.append(f"    int r = lin / {shape[1]};")
             self.lines.append(f"    int c = lin % {shape[1]};")
@@ -396,13 +511,13 @@ class MSLLowering:
 
         if len(shape) == 1:
             cond = guard(["i0"])
-            access = f"*({ptr} + i0*{strides[0]})"
-            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            access = access_at(["i0"])
+            assign = access if cond is None else f"({cond}) ? {access} : {other_expr}"
             self.lines.append(f"for (int i0 = 0; i0 < {shape[0]}; i0++) {dst}[i0] = {assign};")
         elif len(shape) == 2:
             cond = guard(["i0", "i1"])
-            access = f"*({ptr} + i0*{strides[0]} + i1*{strides[1]})"
-            assign = access if cond is None else f"({cond}) ? {access} : 0.0f"
+            access = access_at(["i0", "i1"])
+            assign = access if cond is None else f"({cond}) ? {access} : {other_expr}"
             self.lines.append(
                 f"for (int i0 = 0; i0 < {shape[0]}; i0++) for (int i1 = 0; i1 < {shape[1]}; i1++) "
                 f"{dst}[i0][i1] = {assign};"
@@ -514,16 +629,51 @@ class MSLLowering:
         self.lines.append(f"auto {dst} = {base} + ({offset_expr});")
 
     def visit_TileStoreOp(self, op: TileStoreOp):
-        ptr = self.lookup(op.ptr)
+        _, offset_chain = self._trace_addptr_chain(op.ptr)
+        if not offset_chain:
+            # op.ptr is either a plain scalar pointer, or a
+            # TileSliceViewOp-derived address that ALREADY resolved to
+            # this thread's single element via its own is_store_target
+            # injection (see visit_TileSliceViewOp) -- either way,
+            # self.lookup(op.ptr) is already a complete, correct address.
+            # Unchanged from before this method gained the AddPtrOp-chain
+            # branch below.
+            ptr = self.lookup(op.ptr)
+            val = self.lookup(op.value)
+            store_stmt = f"*({ptr}) = {val};"
+            if op.mask is not None:
+                mask_expr = self.lookup(op.mask)
+                store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
+            if id(op.value) in self.reduce_result_ids:
+                self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
+            else:
+                self.lines.append(store_stmt)
+            return
+
+        # op.ptr is an AddPtrOp chain (e.g.
+        # c_ptrs = C_ptr + offs_m[:,None]*stride_cm + offs_n[None,:]*stride_cn)
+        # -- deferred, never resolved to a single address (visit_AddPtrOp's
+        # array case is free, same as ExpandDimsOp/TileSliceViewOp defer
+        # their own real work). Under the flatten model a store is always
+        # exactly "this one thread's single element," never a loop over
+        # the whole tile -- resolve via flatten_index's
+        # (local_row, local_col) instead of a real (i0, i1) loop, reusing
+        # the exact same address/mask-subscripting machinery
+        # visit_TileLoadOp uses, just called once instead of in a loop.
+        shape = op.ptr.type.shape
+        if len(shape) != 2:
+            raise NotImplementedError(
+                f"visit_TileStoreOp's AddPtrOp-chain path only handles 2D targets, got {shape}"
+            )
+        local_row, local_col = self.flatten_index(shape)
+        address_at, _ = self._resolve_pointer_addressing(op.ptr, shape)
         val = self.lookup(op.value)
-        store_stmt = f"*({ptr}) = {val};"
+        store_stmt = f"*({address_at([local_row, local_col])}) = {val};"
         if op.mask is not None:
-            mask_expr = self.lookup(op.mask)
+            sub = self._broadcast_subscript(op.mask, shape, [local_row, local_col])
+            mask_expr = f"{self.lookup(op.mask)}{sub}"
             store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
-        if id(op.value) in self.reduce_result_ids:
-            self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
-        else:
-            self.lines.append(store_stmt)
+        self.lines.append(store_stmt)
 
 
 def generate_msl(
