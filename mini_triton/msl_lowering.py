@@ -28,56 +28,51 @@ AXIS_SUFFIX = {0: "x", 1: "y", 2: "z"}
 
 
 class MSLLowering:
-    def __init__(self, arg_names: list[str], constexpr_values: dict | None = None, ir_nodes: list | None = None):
+    def __init__(self, arg_names: list[str], constexpr_values: dict, ir_nodes: list):
         self.env: dict[str, str] = {f"%{n}": n for n in arg_names}
         self.lines: list[str] = []
         self.declared: set[str] = set()
-        self.constexpr_values = constexpr_values or {}
-        self.uses_reduction = False
+        self.constexpr_values = constexpr_values
         self.reduce_result_ids: set = set()
-        self.store_target_id = None
         self._store_target_value = None
         self._flatten_shapes: list[tuple[int, int]] = []
-        self.producers: dict = {}
         self.dot_operand_ids: set = set()
         self.shared_tile_decls: list[str] = []
         self.deferred: dict = {}
         self.loop_carried_names: set[str] = set()
-        if ir_nodes is not None:
-            self.producers = build_producer_map(ir_nodes)
-            for node in walk_ops(ir_nodes):
-                if isinstance(node, ForOp):
-                    self.loop_carried_names.update(a.name.lstrip("%") for a in node.iter_args)
-                if isinstance(node, TileStoreOp):
-                    self.store_target_id = id(node.ptr)
-                    self._store_target_value = node.ptr
-                elif isinstance(node, DotOp):
-                    # Known ahead of visiting -- visit_TileLoadOp needs to
-                    # know whether ITS OWN result will later feed a DotOp
-                    # before it decides how to lower the load (cooperative
-                    # shared-memory fill vs. the old private-per-thread
-                    # copy), which a single forward pass can't tell it.
-                    self.dot_operand_ids.add(id(node.lhs))
-                    self.dot_operand_ids.add(id(node.rhs))
-            if self._store_target_value is not None and len(self._store_target_value.type.shape) == 2:
-                # Prime local_row/local_col from the store target's own shape
-                # alone -- not from whether a DotOp happens to exist (that was
-                # the #31-tier bug: a kernel with a 2D sliced store target but
-                # no DotOp, e.g. softmax, would never get primed and crash in
-                # flatten_index below), and not from HOW the store pointer was
-                # built (TileSliceViewOp vs. an AddPtrOp chain -- gating on
-                # isinstance(producer, TileSliceViewOp) here was itself a real
-                # bug: a kernel storing through an AddPtrOp chain with a DotOp
-                # feeding the same (BM,BN) shape would have its first
-                # flatten_index call come from visit_DotOp instead, trapping
-                # local_row/local_col's declaration inside the k-loop's own
-                # nested block -- undeclared-identifier by the time
-                # visit_TileStoreOp reuses the memoized names after the loop
-                # closes). This runs at the top level, before any loop body is
-                # visited, so the declaration is always in scope regardless of
-                # where in the kernel the store target textually sits, or how
-                # its pointer was constructed.
-                self.flatten_index(self._store_target_value.type.shape)
+        self.producers = build_producer_map(ir_nodes)
+        for node in walk_ops(ir_nodes):
+            if isinstance(node, ForOp):
+                self.loop_carried_names.update(a.name.lstrip("%") for a in node.iter_args)
+            if isinstance(node, TileStoreOp):
+                self._store_target_value = node.ptr
+            elif isinstance(node, DotOp):
+                # Known ahead of visiting -- visit_TileLoadOp needs to
+                # know whether ITS OWN result will later feed a DotOp
+                # before it decides how to lower the load (cooperative
+                # shared-memory fill vs. the old private-per-thread
+                # copy), which a single forward pass can't tell it.
+                self.dot_operand_ids.add(id(node.lhs))
+                self.dot_operand_ids.add(id(node.rhs))
+        if self._store_target_value is not None and len(self._store_target_value.type.shape) == 2:
+            # Prime local_row/local_col from the store target's own shape
+            # alone -- not from whether a DotOp happens to exist (that was
+            # the #31-tier bug: a kernel with a 2D sliced store target but
+            # no DotOp, e.g. softmax, would never get primed and crash in
+            # flatten_index below), and not from HOW the store pointer was
+            # built (TileSliceViewOp vs. an AddPtrOp chain -- gating on
+            # isinstance(producer, TileSliceViewOp) here was itself a real
+            # bug: a kernel storing through an AddPtrOp chain with a DotOp
+            # feeding the same (BM,BN) shape would have its first
+            # flatten_index call come from visit_DotOp instead, trapping
+            # local_row/local_col's declaration inside the k-loop's own
+            # nested block -- undeclared-identifier by the time
+            # visit_TileStoreOp reuses the memoized names after the loop
+            # closes). This runs at the top level, before any loop body is
+            # visited, so the declaration is always in scope regardless of
+            # where in the kernel the store target textually sits, or how
+            # its pointer was constructed.
+            self.flatten_index(self._store_target_value.type.shape)
 
     @contextmanager
     def _nested_block(self):
@@ -133,7 +128,9 @@ class MSLLowering:
             return str(v.constant_val)
         if v.name in self.deferred:
             self._materialize(v)
-            
+        return self._msl_name(v)
+
+    def _msl_name(self, v: Value) -> str:
         return self.env.get(v.name, v.name.lstrip("%"))
 
     def element_at(self, value: Value, target_shape: tuple, 
@@ -151,7 +148,7 @@ class MSLLowering:
         for v in operands:
             if v.is_constexpr or v.name in self.deferred:
                 continue
-            if self.env.get(v.name, v.name.lstrip("%")) in self.loop_carried_names:
+            if self._msl_name(v) in self.loop_carried_names:
                 return False
         return True
 
@@ -168,7 +165,7 @@ class MSLLowering:
 
     def _materialize(self, v: Value) -> None:
         element = self.deferred.pop(v.name)
-        self._emit_array(self.env.get(v.name, v.name.lstrip("%")), v, element)
+        self._emit_array(self._msl_name(v), v, element)
     
     def assign(self, dst: str, dtype: str, expr: str):
         """Declares dst on first use, reassigns on every later one -- needed
@@ -579,7 +576,6 @@ class MSLLowering:
         dst = self.define(op.result)
         val = self.lookup(op.source)
 
-        self.uses_reduction = True
         self.reduce_result_ids.add(id(op.result))
         fn = {"sum": "mt_block_sum", "max": "mt_block_max"}[op.kind]
         block_size = infer_threads_per_threadgroup(self.constexpr_values)
@@ -657,7 +653,7 @@ class MSLLowering:
         dst = self.define(op.result)
         base = self.lookup(op.source)
         strides = op.result.type.strides   # same per-axis strides as the base buffer
-        is_store_target = self.store_target_id is not None and id(op.result) == self.store_target_id
+        is_store_target = op.result is self._store_target_value
 
         terms = []
         axis = 0
@@ -737,13 +733,13 @@ def generate_msl(
     args.append("uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]")
     args.append("uint3 threadgroups_per_grid [[threadgroups_per_grid]]")
     args.append("uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]")
-    if visitor.uses_reduction:
+    if visitor.reduce_result_ids:
         args.append("uint simd_lane [[thread_index_in_simdgroup]]")
         args.append("uint simd_group [[simdgroup_index_in_threadgroup]]")
     sig = ",\n        ".join(args)
 
-    header = MSL_REDUCTION_HEADER if visitor.uses_reduction else MSL_BASE_HEADER
-    shared_decl = "    threadgroup float shared_sums[32];\n" if visitor.uses_reduction else ""
+    header = MSL_REDUCTION_HEADER if visitor.reduce_result_ids else MSL_BASE_HEADER
+    shared_decl = "    threadgroup float shared_sums[32];\n" if visitor.reduce_result_ids else ""
     shared_decl += "".join(f"    {decl}\n" for decl in visitor.shared_tile_decls)
 
     return f"""{header}
