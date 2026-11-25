@@ -41,9 +41,13 @@ class MSLLowering:
         self.producers: dict = {}
         self.dot_operand_ids: set = set()
         self.shared_tile_decls: list[str] = []
+        self.deferred: dict = {}
+        self.loop_carried_names: set[str] = set()
         if ir_nodes is not None:
             self.producers = build_producer_map(ir_nodes)
             for node in walk_ops(ir_nodes):
+                if isinstance(node, ForOp):
+                    self.loop_carried_names.update(a.name.lstrip("%") for a in node.iter_args)
                 if isinstance(node, TileStoreOp):
                     self.store_target_id = id(node.ptr)
                     self._store_target_value = node.ptr
@@ -127,8 +131,45 @@ class MSLLowering:
             if isinstance(v.constant_val, float) and math.isinf(v.constant_val):
                 return "-INFINITY" if v.constant_val < 0 else "INFINITY"
             return str(v.constant_val)
+        if v.name in self.deferred:
+            self._materialize(v)
+            
         return self.env.get(v.name, v.name.lstrip("%"))
 
+    def element_at(self, value: Value, target_shape: tuple, 
+        loop_vars: list[str]) -> str:
+        """Expression for one element of `value` read as if broadcast up to
+        target_shape, at loop_vars (one name per target axis)."""
+        if value.type.tile_kind != "array":
+            return self.lookup(value)
+        indices = self._broadcast_indices(value, target_shape, loop_vars)
+        if value.name in self.deferred:
+            return self.deferred[value.name](indices)
+        return self.lookup(value) + "".join(f"[{i}]" for i in indices)
+    
+    def _can_defer(self, *operands: Value) -> bool:
+        for v in operands:
+            if v.is_constexpr or v.name in self.deferred:
+                continue
+            if self.env.get(v.name, v.name.lstrip("%")) in self.loop_carried_names:
+                return False
+        return True
+
+    def _emit_array(self, name: str, value: Value, element) -> None:
+        """Declares `name` over value's real (non-stride-0) axes and fills it
+        from element(own-axis index names)."""
+        real_dims = [d for d, s in zip(value.type.shape, value.type.strides) if s != 0]
+        loop_vars = [f"i{a}" for a in range(len(real_dims))]
+        loops = " ".join(f"for (int {v} = 0; {v} < {n}; {v}++)" for v, n in zip(loop_vars, real_dims))
+        subs = "".join(f"[{v}]" for v in loop_vars)
+        self.lines.append(f"{value.type.msl_dtype} {name}{''.join(f'[{d}]' for d in real_dims)};")
+        self.declared.add(name)
+        self.lines.append(f"{loops} {name}{subs} = {element(loop_vars)};")
+
+    def _materialize(self, v: Value) -> None:
+        element = self.deferred.pop(v.name)
+        self._emit_array(self.env.get(v.name, v.name.lstrip("%")), v, element)
+    
     def assign(self, dst: str, dtype: str, expr: str):
         """Declares dst on first use, reassigns on every later one -- needed
         so a ForOp's loop-carried variable gets mutated in place inside the
@@ -184,18 +225,18 @@ class MSLLowering:
         if op.result.type.tile_kind == "scalar":
             self.lines.append(f"int {dst} = thread_index_in_threadgroup + ({op.start});")
         else:
-            # This range's length doesn't match the kernel's own thread
-            # count (see make_range in compiler.py) -- no per-thread value
-            # means "the i-th element," so materialize a real local array.
-            n = op.end - op.start
-            self.lines.append(f"int {dst}[{n}];")
-            self.declared.add(dst)
-            self.lines.append(f"for (int i = 0; i < {n}; i++) {dst}[i] = i + ({op.start});")
-
+            self.deferred[op.result.name] = lambda idx: f"({idx[0]} + {op.start})"
+    
     def visit_ExpandDimsOp(self, op: ExpandDimsOp):
         # Free -- inserting a size-1 axis doesn't change what expression to
         # evaluate, only its logical shape (consumed later by whatever
         # broadcasts it against another operand).
+        if op.source.name in self.deferred:
+            # The inserted axis has stride 0, so element_at hands this
+            # result's recipe exactly the source's own indices.
+            self.define(op.result)
+            self.deferred[op.result.name] = self.deferred[op.source.name]
+            return
         self.env[op.result.name] = self.lookup(op.source)
 
     def visit_AddPtrOp(self, op: AddPtrOp):
@@ -266,29 +307,36 @@ class MSLLowering:
                 f"already broadcast to that shape, got result shape {shape}, "
                 f"lhs shape {op.lhs.type.shape}, rhs shape {op.rhs.type.shape}"
             )
-        lhs = self.lookup(op.lhs)
-        rhs = self.lookup(op.rhs)
+        if self._can_defer(op.lhs, op.rhs):
+            self.deferred[op.result.name] = lambda idx: (
+                f"({self.element_at(op.lhs, shape, idx)} {op.op} {self.element_at(op.rhs, shape, idx)})"
+            )
+            return
         dims = "".join(f"[{d}]" for d in shape)
         self.lines.append(f"{dtype} {dst}{dims};")
         self.declared.add(dst)
         if len(shape) == 1:
             n = shape[0]
             loop_vars = ["i0"]
-            lhs_sub = self._broadcast_subscript(op.lhs, shape, loop_vars)
-            rhs_sub = self._broadcast_subscript(op.rhs, shape, loop_vars)
-            self.lines.append(f"for (int i0 = 0; i0 < {n}; i0++) {dst}[i0] = {lhs}{lhs_sub} {op.op} {rhs}{rhs_sub};")
+            lhs = self.element_at(op.lhs, shape, loop_vars)
+            rhs = self.element_at(op.rhs, shape, loop_vars)
+            self.lines.append(f"for (int i0 = 0; i0 < {n}; i0++) {dst}[i0] = {lhs} {op.op} {rhs};")
         else:
             n0, n1 = shape
             loop_vars = ["i0", "i1"]
-            lhs_sub = self._broadcast_subscript(op.lhs, shape, loop_vars)
-            rhs_sub = self._broadcast_subscript(op.rhs, shape, loop_vars)
+            lhs = self.element_at(op.lhs, shape, loop_vars)
+            rhs = self.element_at(op.rhs, shape, loop_vars)
             self.lines.append(
                 f"for (int i0 = 0; i0 < {n0}; i0++) for (int i1 = 0; i1 < {n1}; i1++) "
-                f"{dst}[i0][i1] = {lhs}{lhs_sub} {op.op} {rhs}{rhs_sub};"
+                f"{dst}[i0][i1] = {lhs} {op.op} {rhs};"
             )
 
     def _broadcast_subscript(self, value: Value, target_shape: tuple, loop_vars: list[str]) -> str:
-        """Per-axis subscript string (e.g. "[i0][i1]") for reading `value`
+        """_broadcast_indices joined into a subscript string, e.g. "[i0][i1]"."""
+        return "".join(f"[{i}]" for i in self._broadcast_indices(value, target_shape, loop_vars))
+
+    def _broadcast_indices(self, value: Value, target_shape: tuple, loop_vars: list[str]) -> list[str]:
+        """Per-axis index list (e.g. ["i0", "i1"]) for reading `value`
         as if broadcast up to target_shape, indexed by loop_vars (one name
         per target axis). Shared by visit_TileBinOp (where value's shape
         is already guaranteed to equal target_shape -- see
@@ -311,7 +359,7 @@ class MSLLowering:
         omitted entirely rather than emitted as `[0]`, which would wrongly
         assume a real, if trivial, dimension exists."""
         if value.type.tile_kind != "array":
-            return ""
+            return []
         shape = value.type.shape
         strides = value.type.strides
         pad = len(target_shape) - len(shape)
@@ -329,7 +377,7 @@ class MSLLowering:
                     f"{value.name} axis {axis} (size {size}) doesn't broadcast "
                     f"against target axis {target_axis} (size {target_shape[target_axis]})"
                 )
-        return "".join(f"[{i}]" for i in idx)
+        return idx
 
     def visit_BroadcastOp(self, op: BroadcastOp):
         """Numpy-style broadcast of op.source up to op.target_shape, capped
@@ -337,7 +385,6 @@ class MSLLowering:
         per-axis indexing itself is _broadcast_subscript, shared with
         visit_TileBinOp/visit_TileLoadOp."""
         dst = self.define(op.result)
-        src = self.lookup(op.source)
         dtype = op.result.type.msl_dtype
         target_shape = op.target_shape
         if len(target_shape) > 2:
@@ -345,20 +392,24 @@ class MSLLowering:
                 f"visit_BroadcastOp only handles up to 2D target shapes, got {target_shape}"
             )
 
+        if self._can_defer(op.source):
+            self.deferred[op.result.name] = lambda idx: self.element_at(op.source, target_shape, idx)
+            return
+
         dims = "".join(f"[{d}]" for d in target_shape)
         self.lines.append(f"{dtype} {dst}{dims};")
         self.declared.add(dst)
 
         if len(target_shape) == 1:
             n0 = target_shape[0]
-            sub = self._broadcast_subscript(op.source, target_shape, ["i0"])
-            self.lines.append(f"for (int i0 = 0; i0 < {n0}; i0++) {dst}[i0] = {src}{sub};")
+            src =  self.element_at(op.source, target_shape, ["i0"])
+            self.lines.append(f"for (int i0 = 0; i0 < {n0}; i0++) {dst}[i0] = {src};")
         else:
             n0, n1 = target_shape
-            sub = self._broadcast_subscript(op.source, target_shape, ["i0", "i1"])
+            src = self.element_at(op.source, target_shape, ["i0", "i1"])
             self.lines.append(
                 f"for (int i0 = 0; i0 < {n0}; i0++) for (int i1 = 0; i1 < {n1}; i1++) "
-                f"{dst}[i0][i1] = {src}{sub};"
+                f"{dst}[i0][i1] = {src};"
             )
 
     def visit_UnaryOp(self, op: UnaryOp):
@@ -399,8 +450,7 @@ class MSLLowering:
             def address_at(index_names):
                 terms = [base_expr]
                 for off_val in offset_chain:
-                    sub = self._broadcast_subscript(off_val, shape, index_names)
-                    terms.append(f"{self.lookup(off_val)}{sub}")
+                    terms.append(self.element_at(off_val, shape, index_names))
                 return " + ".join(terms)
 
             return address_at, None
@@ -457,13 +507,12 @@ class MSLLowering:
         def mask_at(index_names):
             # op.mask is itself an array-shaped boolean value (e.g. mask_a
             # from offs_m[:,None] < M & ...) -- read it per-element the same
-            # way an AddPtrOp hop's offsets array is read, via
-            # _broadcast_subscript, rather than a plain self.lookup() (which
-            # would only be correct for a genuinely scalar mask).
+            # way an AddPtrOp hop's offsets array is read, via element_at,
+            # rather than a plain self.lookup() (which would only be correct
+            # for a genuinely scalar mask).
             if op.mask is None:
                 return None
-            sub = self._broadcast_subscript(op.mask, shape, index_names)
-            return f"{self.lookup(op.mask)}{sub}"
+            return self.element_at(op.mask, shape, index_names)
 
         def guard(index_names):
             # Two independent sources of a per-element condition, combined
@@ -670,8 +719,7 @@ class MSLLowering:
         val = self.lookup(op.value)
         store_stmt = f"*({address_at([local_row, local_col])}) = {val};"
         if op.mask is not None:
-            sub = self._broadcast_subscript(op.mask, shape, [local_row, local_col])
-            mask_expr = f"{self.lookup(op.mask)}{sub}"
+            mask_expr = self.element_at(op.mask, shape, [local_row, local_col])
             store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
         self.lines.append(store_stmt)
 
