@@ -1,14 +1,8 @@
 # mini_triton/msl_lowering.py
 """
-General IR -> MSL lowering, generalized out of sandbox/spike_matmul_blocked.py's
-MatmulLowering. Ports one op (and one kernel from the coverage target --
-vector_add, scale_kernel, reduce_kernel, vector_sum_kernel, matmul_blocked,
-in that order) at a time, each verified on real Metal hardware before the
-next is added. Deliberately starts with no visit_* methods and none of
-MatmulLowering's thread-position-decoding machinery (store_target_id,
-flatten_index) -- that's tangled up with a known ZerosOp conflation bug
-(see memory/project notes) and needs its own fix before it belongs here,
-not a straight port.
+IR -> MSL lowering. MSLLowering visits the IR built by compiler.IRBuilder and
+emits a Metal kernel body under the flatten mapping (one output element per
+thread); generate_msl wraps that body in the kernel signature and header.
 """
 import math
 
@@ -55,23 +49,10 @@ class MSLLowering:
                 self.dot_operand_ids.add(id(node.lhs))
                 self.dot_operand_ids.add(id(node.rhs))
         if self._store_target_value is not None and len(self._store_target_value.type.shape) == 2:
-            # Prime local_row/local_col from the store target's own shape
-            # alone -- not from whether a DotOp happens to exist (that was
-            # the #31-tier bug: a kernel with a 2D sliced store target but
-            # no DotOp, e.g. softmax, would never get primed and crash in
-            # flatten_index below), and not from HOW the store pointer was
-            # built (TileSliceViewOp vs. an AddPtrOp chain -- gating on
-            # isinstance(producer, TileSliceViewOp) here was itself a real
-            # bug: a kernel storing through an AddPtrOp chain with a DotOp
-            # feeding the same (BM,BN) shape would have its first
-            # flatten_index call come from visit_DotOp instead, trapping
-            # local_row/local_col's declaration inside the k-loop's own
-            # nested block -- undeclared-identifier by the time
-            # visit_TileStoreOp reuses the memoized names after the loop
-            # closes). This runs at the top level, before any loop body is
-            # visited, so the declaration is always in scope regardless of
-            # where in the kernel the store target textually sits, or how
-            # its pointer was constructed.
+            # Prime local_row/local_col at the top level, before any loop body
+            # is visited, so the declaration is in scope wherever the store
+            # sits -- keyed on the store target's shape alone, not on DotOp
+            # presence or how the store pointer was built.
             self.flatten_index(self._store_target_value.type.shape)
 
     @contextmanager
@@ -185,12 +166,6 @@ class MSLLowering:
             handler(node)
         return "\n    ".join(self.lines)
 
-    # -------------------------------------------------------------------
-    # visit_*: ported one op/one coverage-target kernel at a time -- see
-    # this module's docstring. vector_add/scale_kernel need the first six;
-    # reduce_kernel adds ReduceOp.
-    # -------------------------------------------------------------------
-
     def visit_DotOp(self, op: DotOp):
         dst = self.define(op.result)
         lhs, rhs = self.lookup(op.lhs), self.lookup(op.rhs)
@@ -268,7 +243,7 @@ class MSLLowering:
         eagerly and is always safely self.lookup()-able. Returns
         (root_value, offsets) with offsets in root-to-leaf order (the
         order they were textually added in the kernel), so pairing them
-        with the final result's own shape via _broadcast_subscript indexes
+        with the final result's own shape via element_at indexes
         each one correctly regardless of which hop it came from."""
         offsets = []
         val = ptr_value
@@ -328,20 +303,10 @@ class MSLLowering:
                 f"{dst}[i0][i1] = {lhs} {op.op} {rhs};"
             )
 
-    def _broadcast_subscript(self, value: Value, target_shape: tuple, loop_vars: list[str]) -> str:
-        """_broadcast_indices joined into a subscript string, e.g. "[i0][i1]"."""
-        return "".join(f"[{i}]" for i in self._broadcast_indices(value, target_shape, loop_vars))
-
     def _broadcast_indices(self, value: Value, target_shape: tuple, loop_vars: list[str]) -> list[str]:
         """Per-axis index list (e.g. ["i0", "i1"]) for reading `value`
         as if broadcast up to target_shape, indexed by loop_vars (one name
-        per target axis). Shared by visit_TileBinOp (where value's shape
-        is already guaranteed to equal target_shape -- see
-        _align_binop_operands -- so this only ever needs to skip phantom
-        axes, never stretch), visit_BroadcastOp (where value may be
-        smaller-shaped and genuinely need stretching), and
-        visit_TileLoadOp's AddPtrOp-chain addressing (same rule again, for
-        offset arrays that were never pre-broadcast to the load's shape).
+        per target axis). Used by element_at.
 
         A tile_kind != "array" value isn't a real indexable C array at all
         regardless of what its own `shape` says (that's pure bookkeeping,
@@ -378,9 +343,8 @@ class MSLLowering:
 
     def visit_BroadcastOp(self, op: BroadcastOp):
         """Numpy-style broadcast of op.source up to op.target_shape, capped
-        at rank 2 (matching this file's existing 1D/2D convention) --
-        per-axis indexing itself is _broadcast_subscript, shared with
-        visit_TileBinOp/visit_TileLoadOp."""
+        at rank 2 (matching this file's 1D/2D convention). Deferred as a
+        recipe unless _can_defer refuses; per-axis indexing is element_at."""
         dst = self.define(op.result)
         dtype = op.result.type.msl_dtype
         target_shape = op.target_shape
@@ -433,15 +397,12 @@ class MSLLowering:
         if offset_chain:
             # Deferred pointer-arithmetic addressing (e.g.
             # a_ptrs = A_ptr + offs_m[:,None]*stride_am + offs_k[None,:]*stride_ak):
-            # there's no single symbolic pointer to add an index*stride onto
-            # -- each hop's own offsets array already holds real per-element
-            # values (computed by ordinary TileBinOp/BroadcastOp earlier),
-            # so the address is just the base plus each one read at this
-            # same element, broadcast-subscripted exactly like any other
-            # array operand. No automatic bounds-check exists for this path
-            # (unlike the TileSliceViewOp case below) -- there's no slice
-            # shape to derive one from, so an out-of-bounds read/write here
-            # is a real risk unless the kernel supplies its own mask=.
+            # there's no single symbolic pointer to add an index*stride onto,
+            # so the address is the base plus each hop's offset read at this
+            # element via element_at. No automatic bounds-check exists for
+            # this path (unlike the TileSliceViewOp case below) -- there's no
+            # slice shape to derive one from, so an out-of-bounds read/write
+            # here is a real risk unless the kernel supplies its own mask=.
             base_expr = self.lookup(root)
 
             def address_at(index_names):
@@ -514,8 +475,8 @@ class MSLLowering:
         def guard(index_names):
             # Two independent sources of a per-element condition, combined
             # when both are present: the auto-derived slice bounds-check
-            # (bounds, existing), and an explicit kernel-supplied mask= (new).
-            # Neither, either, or both may apply to a given load.
+            # (bounds) and an explicit kernel-supplied mask=. Neither,
+            # either, or both may apply to a given load.
             terms = []
             if bounds is not None:
                 terms.append(
@@ -590,10 +551,7 @@ class MSLLowering:
         # Flattening: each thread owns exactly one scalar of the logical
         # tile under the M4 flatten mapping, regardless of this ZerosOp's
         # declared shape -- a (1,), (BLOCK_N,), or (BLOCK_M, BLOCK_N) zeros
-        # all lower to the same single zero-initialized register. (A 2D
-        # output-tile accumulator whose *consumers* need local_row/local_col
-        # decoding -- matmul_blocked's DotOp -- is a separate concern, not
-        # ported here yet; see this module's docstring.)
+        # all lower to the same single zero-initialized register.
         dst = self.define(op.result)
         dtype = op.result.type.msl_dtype
         self.assign(dst, dtype, "0.0f")
@@ -681,8 +639,6 @@ class MSLLowering:
             # this thread's single element via its own is_store_target
             # injection (see visit_TileSliceViewOp) -- either way,
             # self.lookup(op.ptr) is already a complete, correct address.
-            # Unchanged from before this method gained the AddPtrOp-chain
-            # branch below.
             ptr = self.lookup(op.ptr)
             val = self.lookup(op.value)
             store_stmt = f"*({ptr}) = {val};"
@@ -696,15 +652,10 @@ class MSLLowering:
             return
 
         # op.ptr is an AddPtrOp chain (e.g.
-        # c_ptrs = C_ptr + offs_m[:,None]*stride_cm + offs_n[None,:]*stride_cn)
-        # -- deferred, never resolved to a single address (visit_AddPtrOp's
-        # array case is free, same as ExpandDimsOp/TileSliceViewOp defer
-        # their own real work). Under the flatten model a store is always
-        # exactly "this one thread's single element," never a loop over
-        # the whole tile -- resolve via flatten_index's
-        # (local_row, local_col) instead of a real (i0, i1) loop, reusing
-        # the exact same address/mask-subscripting machinery
-        # visit_TileLoadOp uses, just called once instead of in a loop.
+        # c_ptrs = C_ptr + offs_m[:,None]*stride_cm + offs_n[None,:]*stride_cn).
+        # Under the flatten model a store is exactly this thread's one
+        # element, so resolve the address and mask once at flatten_index's
+        # (local_row, local_col) instead of looping over the tile.
         shape = op.ptr.type.shape
         if len(shape) != 2:
             raise NotImplementedError(
