@@ -569,10 +569,6 @@ class IRBuilder(ast.NodeVisitor):
     # above for the actual IR construction and validity checks.
     # -------------------------------------------------------------------
 
-    def visit_FunctionDef(self, node: ast.FunctionDef):
-        for stmt in node.body:
-            self.visit(stmt)
-
     def visit_Assign(self, node: ast.Assign):
         # Handles: target = expr (e.g. A_slice = A_ptr[:16, :16])
         target_name = node.targets[0].id
@@ -591,20 +587,142 @@ class IRBuilder(ast.NodeVisitor):
         res_val = self.make_binop(op_symbol, lhs_val, rhs_val, name_hint=f"{target_name}_aug")
         self.symbol_table[target_name] = res_val
 
-    def visit_If(self, node: ast.If):
-        cond_val = self.visit(node.test)
+    def visit_BinOp(self, node: ast.BinOp) -> Value:
+        lhs_val: Value = self.visit(node.left)
+        rhs_val: Value = self.visit(node.right)
+        op_symbol = self.BINOP_MAP[type(node.op)]
 
-        reassigned = self._find_reassigned_names(node.body) + self._find_reassigned_names(node.orelse)
-        if reassigned:
+        if op_symbol == "+" and lhs_val.type.is_ptr and not rhs_val.type.is_ptr:
+            return self.make_add_ptr(lhs_val, rhs_val)
+        if op_symbol == "+" and rhs_val.type.is_ptr and not lhs_val.type.is_ptr:
+            return self.make_add_ptr(rhs_val, lhs_val)
+        if lhs_val.type.is_ptr or rhs_val.type.is_ptr:
             raise NotImplementedError(
-                f"if-statements that reassign outer-scope names {reassigned} aren't supported yet "
-                "-- value-merging across branches needs explicit results, not implemented"
+                f"Unsupported pointer arithmetic: {op_symbol} between {lhs_val.type} and {rhs_val.type}"
+            )
+        return self.make_binop(op_symbol, lhs_val, rhs_val)
+
+    def visit_Call(self, node: ast.Call):
+        # A bare `float(...)` call (e.g. `-float('inf')`, Python's idiom for
+        # writing infinity -- there's no literal syntax for it) isn't a call
+        # into the language module at all; it's a Python builtin we fold at
+        # compile time. Checked before _resolve_call_target, which assumes
+        # node.func is always an Attribute (tl.foo) and would crash on this
+        # bare Name otherwise.
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "float"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+        ):
+            val = float(node.args[0].value)
+            return Value(name=str(val), type=TileType(dtype="float32"), is_constexpr=True, constant_val=val)
+
+        # Handles: tl.load(A_slice)
+        attr = self._resolve_call_target(node)
+        if attr is None:
+            raise NotImplementedError(f"Unhandled call: not a call into the language module: {ast.dump(node.func)}")
+
+        if attr == "arange":
+            start = self._eval_const_int(node.args[0])
+            end = self._eval_const_int(node.args[1])
+            return self.make_range(start, end)
+
+        if attr == "dot":
+            lhs_val = self.visit(node.args[0])
+            rhs_val = self.visit(node.args[1])
+            return self.make_dot(lhs_val, rhs_val)
+
+        if attr == "exp":
+            arg_val = self.visit(node.args[0])
+            return self.make_unary(arg_val, "exp")
+
+        if attr == "load":
+            arg_val = self.visit(node.args[0])
+            mask_val = self._resolve_kwarg(node, "mask")
+            other_val = self._resolve_kwarg(node, "other")
+            return self.make_tile_load(arg_val, mask_val, other_val)
+
+        if attr == "max":
+            arg_val = self.visit(node.args[0])
+            axis_node = self._extract_arg(node, 1, "axis")
+            # Omitted axis means "reduce the whole tile" -- same convention
+            # the old MSLVisitor already uses for tl.sum.
+            axis = 0 if axis_node is None else self._eval_const_int(axis_node)
+            return self.make_reduce(arg_val, axis, "max")
+
+        if attr == "program_id":
+            axis_node = self._extract_arg(node, 0, "axis")
+            if axis_node is None:
+                raise NotImplementedError("tl.program_id requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
+            return self.make_program_id(axis)
+
+        if attr == "num_programs":
+            axis_node = self._extract_arg(node, 0, "axis")
+            if axis_node is None:
+                raise NotImplementedError("tl.num_programs requires an axis argument.")
+            axis = self._eval_const_int(axis_node)
+            return self.make_num_programs(axis)
+
+        if attr == "sum":
+            arg_val = self.visit(node.args[0])
+            axis_node = self._extract_arg(node, 1, "axis")
+            axis = 0 if axis_node is None else self._eval_const_int(axis_node)
+            return self.make_reduce(arg_val, axis, "sum")
+
+        if attr == "zeros":
+            shape_node = self._extract_arg(node, 0, "shape")
+            dtype_node = self._extract_arg(node, 1, "dtype")
+
+            if isinstance(shape_node, (ast.Tuple, ast.List)):
+                shape = tuple(self._eval_const_int(elt) for elt in shape_node.elts)
+            else:
+                shape = (self._eval_const_int(shape_node),)
+
+            dtype_name = getattr(dtype_node, "attr", getattr(dtype_node, "id", "float32")) if dtype_node is not None else "float32"
+            return self.make_zeros(shape, dtype_name)
+
+        raise NotImplementedError(f"Unhandled call: {attr}")
+
+    def visit_Compare(self, node: ast.Compare) -> Value:
+        if len(node.ops) != 1:
+            raise NotImplementedError("Only single comparisons are supported.")
+        lhs_val = self.visit(node.left)
+        rhs_val = self.visit(node.comparators[0])
+        op_symbol = self.COMPARE_MAP[type(node.ops[0])]
+        return self.make_compare(op_symbol, lhs_val, rhs_val)
+
+    def visit_Constant(self, node: ast.Constant) -> Value:
+        val = node.value
+        if isinstance(val, bool):
+            dtype = "bool"
+        elif isinstance(val, int):
+            dtype = "int32"
+        elif isinstance(val, float):
+            dtype = "float32"
+        else:
+            raise NotImplementedError(f"Unsupported literal: {ast.dump(node)}")
+        return Value(name=str(val), type=TileType(dtype=dtype), is_constexpr=True, constant_val=val)
+
+    def visit_Expr(self, node: ast.Expr):
+        if not isinstance(node.value, ast.Call):
+            return
+        call = node.value
+        attr = self._resolve_call_target(call)
+        if attr is None:
+            raise NotImplementedError(
+                f"Unhandled expression-statement call: not a call into the language module: {ast.dump(call.func)}"
             )
 
-        then_body = self._build_region(node.body)
-        else_body = self._build_region(node.orelse)
+        if attr == "store":
+            ptr_val = self.visit(call.args[0])
+            value_val = self.visit(call.args[1])
+            mask_val = self._resolve_kwarg(call, "mask")
+            self.make_store(ptr_val, value_val, mask_val)
+            return
 
-        self.make_if_op(cond_val, then_body, else_body)
+        raise NotImplementedError(f"Unhandled expression-statement call: {attr}")
 
     def visit_For(self, node: ast.For):
         # node.iter must be the builtin range(...) or the language module's
@@ -691,165 +809,27 @@ class IRBuilder(ast.NodeVisitor):
         for name, result_val in zip(carried_names, for_op.result_values):
             self.symbol_table[name] = result_val
 
-    def visit_Constant(self, node: ast.Constant) -> Value:
-        val = node.value
-        if isinstance(val, bool):
-            dtype = "bool"
-        elif isinstance(val, int):
-            dtype = "int32"
-        elif isinstance(val, float):
-            dtype = "float32"
-        else:
-            raise NotImplementedError(f"Unsupported literal: {ast.dump(node)}")
-        return Value(name=str(val), type=TileType(dtype=dtype), is_constexpr=True, constant_val=val)
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_If(self, node: ast.If):
+        cond_val = self.visit(node.test)
+
+        reassigned = self._find_reassigned_names(node.body) + self._find_reassigned_names(node.orelse)
+        if reassigned:
+            raise NotImplementedError(
+                f"if-statements that reassign outer-scope names {reassigned} aren't supported yet "
+                "-- value-merging across branches needs explicit results, not implemented"
+            )
+
+        then_body = self._build_region(node.body)
+        else_body = self._build_region(node.orelse)
+
+        self.make_if_op(cond_val, then_body, else_body)
 
     def visit_Name(self, node: ast.Name) -> Value:
         return self.symbol_table[node.id]
-
-    def visit_UnaryOp(self, node: ast.UnaryOp) -> Value:
-        # Python's own unary operators (-x, not x, ...) -- unrelated to our
-        # own IR's UnaryOp dataclass (tl.exp etc.), which is only ever
-        # reached via visit_Call. Scoped to just the constexpr case for now
-        # (e.g. -float('inf')): negating an already-known compile-time
-        # constant is pure constant-folding, same category as
-        # visit_Constant, so it builds a Value directly rather than
-        # recording a real IR op. Negating a genuine runtime value (e.g.
-        # `-x` where x is a loaded tile) isn't handled yet -- that would
-        # need an actual op recorded and lowered, not just folded here.
-        operand_val = self.visit(node.operand)
-        if isinstance(node.op, ast.USub) and operand_val.is_constexpr:
-            return Value(
-                name=str(-operand_val.constant_val),
-                type=operand_val.type,
-                is_constexpr=True,
-                constant_val=-operand_val.constant_val,
-            )
-        raise NotImplementedError(f"Unsupported unary op: {ast.dump(node)}")
-
-    def visit_BinOp(self, node: ast.BinOp) -> Value:
-        lhs_val: Value = self.visit(node.left)
-        rhs_val: Value = self.visit(node.right)
-        op_symbol = self.BINOP_MAP[type(node.op)]
-
-        if op_symbol == "+" and lhs_val.type.is_ptr and not rhs_val.type.is_ptr:
-            return self.make_add_ptr(lhs_val, rhs_val)
-        if op_symbol == "+" and rhs_val.type.is_ptr and not lhs_val.type.is_ptr:
-            return self.make_add_ptr(rhs_val, lhs_val)
-        if lhs_val.type.is_ptr or rhs_val.type.is_ptr:
-            raise NotImplementedError(
-                f"Unsupported pointer arithmetic: {op_symbol} between {lhs_val.type} and {rhs_val.type}"
-            )
-        return self.make_binop(op_symbol, lhs_val, rhs_val)
-
-    def visit_Call(self, node: ast.Call):
-        # A bare `float(...)` call (e.g. `-float('inf')`, Python's idiom for
-        # writing infinity -- there's no literal syntax for it) isn't a call
-        # into the language module at all; it's a Python builtin we fold at
-        # compile time. Checked before _resolve_call_target, which assumes
-        # node.func is always an Attribute (tl.foo) and would crash on this
-        # bare Name otherwise.
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id == "float"
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Constant)
-        ):
-            val = float(node.args[0].value)
-            return Value(name=str(val), type=TileType(dtype="float32"), is_constexpr=True, constant_val=val)
-
-        # Handles: tl.load(A_slice)
-        attr = self._resolve_call_target(node)
-        if attr is None:
-            raise NotImplementedError(f"Unhandled call: not a call into the language module: {ast.dump(node.func)}")
-
-        if attr == "arange":
-            start = self._eval_const_int(node.args[0])
-            end = self._eval_const_int(node.args[1])
-            return self.make_range(start, end)
-
-        if attr == "dot":
-            lhs_val = self.visit(node.args[0])
-            rhs_val = self.visit(node.args[1])
-            return self.make_dot(lhs_val, rhs_val)
-
-        if attr == "exp":
-            arg_val = self.visit(node.args[0])
-            return self.make_unary(arg_val, "exp")
-
-        if attr == "load":
-            arg_val = self.visit(node.args[0])
-            mask_val = self._resolve_kwarg(node, "mask")
-            other_val = self._resolve_kwarg(node, "other")
-            return self.make_tile_load(arg_val, mask_val, other_val)
-
-        if attr == "max":
-            arg_val = self.visit(node.args[0])
-            axis_node = self._extract_arg(node, 1, "axis")
-            # Omitted axis means "reduce the whole tile" -- same convention
-            # the old MSLVisitor already uses for tl.sum.
-            axis = 0 if axis_node is None else self._eval_const_int(axis_node)
-            return self.make_reduce(arg_val, axis, "max")
-
-        if attr == "program_id":
-            axis_node = self._extract_arg(node, 0, "axis")
-            if axis_node is None:
-                raise NotImplementedError("tl.program_id requires an axis argument.")
-            axis = self._eval_const_int(axis_node)
-            return self.make_program_id(axis)
-
-        if attr == "num_programs":
-            axis_node = self._extract_arg(node, 0, "axis")
-            if axis_node is None:
-                raise NotImplementedError("tl.num_programs requires an axis argument.")
-            axis = self._eval_const_int(axis_node)
-            return self.make_num_programs(axis)
-
-        if attr == "sum":
-            arg_val = self.visit(node.args[0])
-            axis_node = self._extract_arg(node, 1, "axis")
-            axis = 0 if axis_node is None else self._eval_const_int(axis_node)
-            return self.make_reduce(arg_val, axis, "sum")
-        
-        if attr == "zeros":
-            shape_node = self._extract_arg(node, 0, "shape")
-            dtype_node = self._extract_arg(node, 1, "dtype")
-
-            if isinstance(shape_node, (ast.Tuple, ast.List)):
-                shape = tuple(self._eval_const_int(elt) for elt in shape_node.elts)
-            else:
-                shape = (self._eval_const_int(shape_node),)
-
-            dtype_name = getattr(dtype_node, "attr", getattr(dtype_node, "id", "float32")) if dtype_node is not None else "float32"
-            return self.make_zeros(shape, dtype_name)
-
-        raise NotImplementedError(f"Unhandled call: {attr}")
-
-    def visit_Compare(self, node: ast.Compare) -> Value:
-        if len(node.ops) != 1:
-            raise NotImplementedError("Only single comparisons are supported.")
-        lhs_val = self.visit(node.left)
-        rhs_val = self.visit(node.comparators[0])
-        op_symbol = self.COMPARE_MAP[type(node.ops[0])]
-        return self.make_compare(op_symbol, lhs_val, rhs_val)
-
-    def visit_Expr(self, node: ast.Expr):
-        if not isinstance(node.value, ast.Call):
-            return
-        call = node.value
-        attr = self._resolve_call_target(call)
-        if attr is None:
-            raise NotImplementedError(
-                f"Unhandled expression-statement call: not a call into the language module: {ast.dump(call.func)}"
-            )
-
-        if attr == "store":
-            ptr_val = self.visit(call.args[0])
-            value_val = self.visit(call.args[1])
-            mask_val = self._resolve_kwarg(call, "mask")
-            self.make_store(ptr_val, value_val, mask_val)
-            return
-
-        raise NotImplementedError(f"Unhandled expression-statement call: {attr}")
 
     def visit_Subscript(self, node: ast.Subscript) -> Value:
         base_val = self.visit(node.value)
@@ -949,6 +929,26 @@ class IRBuilder(ast.NodeVisitor):
             raise NotImplementedError("Expected a bare ':' alongside None for a register-value broadcast.")
         return self.make_expand_dims(base_val, axis)
 
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> Value:
+        # Python's own unary operators (-x, not x, ...) -- unrelated to our
+        # own IR's UnaryOp dataclass (tl.exp etc.), which is only ever
+        # reached via visit_Call. Scoped to just the constexpr case for now
+        # (e.g. -float('inf')): negating an already-known compile-time
+        # constant is pure constant-folding, same category as
+        # visit_Constant, so it builds a Value directly rather than
+        # recording a real IR op. Negating a genuine runtime value (e.g.
+        # `-x` where x is a loaded tile) isn't handled yet -- that would
+        # need an actual op recorded and lowered, not just folded here.
+        operand_val = self.visit(node.operand)
+        if isinstance(node.op, ast.USub) and operand_val.is_constexpr:
+            return Value(
+                name=str(-operand_val.constant_val),
+                type=operand_val.type,
+                is_constexpr=True,
+                constant_val=-operand_val.constant_val,
+            )
+        raise NotImplementedError(f"Unsupported unary op: {ast.dump(node)}")
+
 
 class MSLVisitor(ast.NodeVisitor):
     TRITON_DTYPE_MAP = {
@@ -997,10 +997,6 @@ class MSLVisitor(ast.NodeVisitor):
             args.append("uint simd_lane [[thread_index_in_simdgroup]]")
             args.append("uint simd_group [[simdgroup_index_in_threadgroup]]")
         return ",\n        ".join(args)
-
-    def visit_FunctionDef(self, node: ast.FunctionDef):
-        for stmt in node.body:
-            self.visit(stmt)
 
     def eval_expr(self, node) -> str:
         if isinstance(node, ast.Name):
@@ -1228,6 +1224,10 @@ class MSLVisitor(ast.NodeVisitor):
 
         self.body_lines = outer_body
         self.body_lines.append("}")
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        for stmt in node.body:
+            self.visit(stmt)
 
     def get_msl_body(self) -> str:
         # No global mask-wrap anymore: tl.load/tl.store each handle their own
