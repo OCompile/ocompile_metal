@@ -39,6 +39,11 @@ def analyze_kernel(ir_nodes: list) -> KernelAnalysis:
         if isinstance(node, ForOp):
             loop_carried_names.update(a.name.lstrip("%") for a in node.iter_args)
         elif isinstance(node, TileStoreOp):
+            if store_target is not None:
+                raise NotImplementedError(
+                    "MSLLowering supports one tl.store per kernel; found a second store "
+                    f"to {node.ptr.name} after {store_target.name}"
+                )
             store_target = node.ptr
         elif isinstance(node, DotOp):
             # visit_TileLoadOp must know whether its result feeds a DotOp
