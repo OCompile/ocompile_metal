@@ -29,22 +29,6 @@ def const(name: str, val) -> Value:
 _DECL_RE = re.compile(r"^\s*(?:int|float|bool|half|char|long|uint)\s+(\w+)((?:\[\d+\])+);\s*$")
 
 
-def assert_subscripts_within_declared_rank(body: str) -> None:
-    declared_rank: dict[str, int] = {}
-    for line in body.splitlines():
-        m = _DECL_RE.match(line)
-        if m:
-            declared_rank[m.group(1)] = m.group(2).count("[")
-    assert declared_rank
-    for name, rank in declared_rank.items():
-        for usage in re.finditer(rf"\b{re.escape(name)}((?:\[[^\[\];,]+\])+)", body):
-            usage_rank = usage.group(1).count("[")
-            assert usage_rank <= rank, (
-                f"{name} declared with rank {rank} but subscripted with rank "
-                f"{usage_rank} in: {usage.group(0)!r}\n\nfull body:\n{body}"
-            )
-
-
 def test_masked_store_through_addptr_chain():
     BLOCK_SIZE_M, BLOCK_SIZE_N = 32, 32
     M, N = 100, 90
@@ -90,7 +74,8 @@ def test_masked_store_through_addptr_chain():
         ir_nodes=builder.ir_nodes,
     )
     body = lowering.visit(builder.ir_nodes)
-    assert_subscripts_within_declared_rank(body)
+    # Offsets and mask are all deferred into the store line itself.
+    assert not any(_DECL_RE.match(line) for line in body.splitlines()), body
 
     # flatten_index's (local_row, local_col) must be declared exactly once,
     # resolving this thread's single position.
@@ -98,13 +83,15 @@ def test_masked_store_through_addptr_chain():
     assert re.search(r"uint local_col_0 = thread_index_in_threadgroup % 32;", body)
 
     final_line = body.splitlines()[-1]
-    # Gated on the mask read at THIS thread's position (not a bare array
+    # Gated on the mask evaluated at THIS thread's position (not a bare array
     # name, which would array-to-pointer-decay to always-true), addressed
-    # through the base pointer plus each hop's own offset subscripted at
+    # through the base pointer plus each hop's offset at
     # (local_row_0, local_col_0), assigning the stored value directly.
-    assert re.search(r"if \(mask_c\d+\[local_row_0\]\[local_col_0\]\) \{ \*\(C_ptr \+ ", final_line)
-    assert re.search(r"\[local_row_0\]\[0\] \+ ", final_line)
-    assert re.search(r"\[0\]\[local_col_0\]\) = acc; \}$", final_line.rstrip())
+    assert final_line.strip() == (
+        "if ((((m_start + (local_row_0 + 0)) < 100) & ((n_start + (local_col_0 + 0)) < 90))) "
+        "{ *(C_ptr + ((m_start + (local_row_0 + 0)) * stride_cm) "
+        "+ ((n_start + (local_col_0 + 0)) * stride_cn)) = acc; }"
+    )
 
 
 if __name__ == "__main__":

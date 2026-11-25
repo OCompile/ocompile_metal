@@ -231,6 +231,12 @@ class MSLLowering:
         # Free -- inserting a size-1 axis doesn't change what expression to
         # evaluate, only its logical shape (consumed later by whatever
         # broadcasts it against another operand).
+        if op.source.name in self.deferred:
+            # The inserted axis has stride 0, so element_at hands this
+            # result's recipe exactly the source's own indices.
+            self.define(op.result)
+            self.deferred[op.result.name] = self.deferred[op.source.name]
+            return
         self.env[op.result.name] = self.lookup(op.source)
 
     def visit_AddPtrOp(self, op: AddPtrOp):
@@ -301,25 +307,28 @@ class MSLLowering:
                 f"already broadcast to that shape, got result shape {shape}, "
                 f"lhs shape {op.lhs.type.shape}, rhs shape {op.rhs.type.shape}"
             )
-        lhs = self.lookup(op.lhs)
-        rhs = self.lookup(op.rhs)
+        if self._can_defer(op.lhs, op.rhs):
+            self.deferred[op.result.name] = lambda idx: (
+                f"({self.element_at(op.lhs, shape, idx)} {op.op} {self.element_at(op.rhs, shape, idx)})"
+            )
+            return
         dims = "".join(f"[{d}]" for d in shape)
         self.lines.append(f"{dtype} {dst}{dims};")
         self.declared.add(dst)
         if len(shape) == 1:
             n = shape[0]
             loop_vars = ["i0"]
-            lhs_sub = self._broadcast_subscript(op.lhs, shape, loop_vars)
-            rhs_sub = self._broadcast_subscript(op.rhs, shape, loop_vars)
-            self.lines.append(f"for (int i0 = 0; i0 < {n}; i0++) {dst}[i0] = {lhs}{lhs_sub} {op.op} {rhs}{rhs_sub};")
+            lhs = self.element_at(op.lhs, shape, loop_vars)
+            rhs = self.element_at(op.rhs, shape, loop_vars)
+            self.lines.append(f"for (int i0 = 0; i0 < {n}; i0++) {dst}[i0] = {lhs} {op.op} {rhs};")
         else:
             n0, n1 = shape
             loop_vars = ["i0", "i1"]
-            lhs_sub = self._broadcast_subscript(op.lhs, shape, loop_vars)
-            rhs_sub = self._broadcast_subscript(op.rhs, shape, loop_vars)
+            lhs = self.element_at(op.lhs, shape, loop_vars)
+            rhs = self.element_at(op.rhs, shape, loop_vars)
             self.lines.append(
                 f"for (int i0 = 0; i0 < {n0}; i0++) for (int i1 = 0; i1 < {n1}; i1++) "
-                f"{dst}[i0][i1] = {lhs}{lhs_sub} {op.op} {rhs}{rhs_sub};"
+                f"{dst}[i0][i1] = {lhs} {op.op} {rhs};"
             )
 
     def _broadcast_subscript(self, value: Value, target_shape: tuple, loop_vars: list[str]) -> str:
@@ -376,7 +385,6 @@ class MSLLowering:
         per-axis indexing itself is _broadcast_subscript, shared with
         visit_TileBinOp/visit_TileLoadOp."""
         dst = self.define(op.result)
-        src = self.lookup(op.source)
         dtype = op.result.type.msl_dtype
         target_shape = op.target_shape
         if len(target_shape) > 2:
@@ -384,20 +392,24 @@ class MSLLowering:
                 f"visit_BroadcastOp only handles up to 2D target shapes, got {target_shape}"
             )
 
+        if self._can_defer(op.source):
+            self.deferred[op.result.name] = lambda idx: self.element_at(op.source, target_shape, idx)
+            return
+
         dims = "".join(f"[{d}]" for d in target_shape)
         self.lines.append(f"{dtype} {dst}{dims};")
         self.declared.add(dst)
 
         if len(target_shape) == 1:
             n0 = target_shape[0]
-            sub = self._broadcast_subscript(op.source, target_shape, ["i0"])
-            self.lines.append(f"for (int i0 = 0; i0 < {n0}; i0++) {dst}[i0] = {src}{sub};")
+            src =  self.element_at(op.source, target_shape, ["i0"])
+            self.lines.append(f"for (int i0 = 0; i0 < {n0}; i0++) {dst}[i0] = {src};")
         else:
             n0, n1 = target_shape
-            sub = self._broadcast_subscript(op.source, target_shape, ["i0", "i1"])
+            src = self.element_at(op.source, target_shape, ["i0", "i1"])
             self.lines.append(
                 f"for (int i0 = 0; i0 < {n0}; i0++) for (int i1 = 0; i1 < {n1}; i1++) "
-                f"{dst}[i0][i1] = {src}{sub};"
+                f"{dst}[i0][i1] = {src};"
             )
 
     def visit_UnaryOp(self, op: UnaryOp):
@@ -438,8 +450,7 @@ class MSLLowering:
             def address_at(index_names):
                 terms = [base_expr]
                 for off_val in offset_chain:
-                    sub = self._broadcast_subscript(off_val, shape, index_names)
-                    terms.append(f"{self.lookup(off_val)}{sub}")
+                    terms.append(self.element_at(off_val, shape, index_names))
                 return " + ".join(terms)
 
             return address_at, None
@@ -496,13 +507,12 @@ class MSLLowering:
         def mask_at(index_names):
             # op.mask is itself an array-shaped boolean value (e.g. mask_a
             # from offs_m[:,None] < M & ...) -- read it per-element the same
-            # way an AddPtrOp hop's offsets array is read, via
-            # _broadcast_subscript, rather than a plain self.lookup() (which
-            # would only be correct for a genuinely scalar mask).
+            # way an AddPtrOp hop's offsets array is read, via element_at,
+            # rather than a plain self.lookup() (which would only be correct
+            # for a genuinely scalar mask).
             if op.mask is None:
                 return None
-            sub = self._broadcast_subscript(op.mask, shape, index_names)
-            return f"{self.lookup(op.mask)}{sub}"
+            return self.element_at(op.mask, shape, index_names)
 
         def guard(index_names):
             # Two independent sources of a per-element condition, combined
@@ -709,8 +719,7 @@ class MSLLowering:
         val = self.lookup(op.value)
         store_stmt = f"*({address_at([local_row, local_col])}) = {val};"
         if op.mask is not None:
-            sub = self._broadcast_subscript(op.mask, shape, [local_row, local_col])
-            mask_expr = f"{self.lookup(op.mask)}{sub}"
+            mask_expr = self.element_at(op.mask, shape, [local_row, local_col])
             store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
         self.lines.append(store_stmt)
 

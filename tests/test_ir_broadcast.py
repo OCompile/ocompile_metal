@@ -81,8 +81,14 @@ def test_scalar_into_array_broadcast_1d():
         constexpr_values={"BLOCK_SIZE_M": BLOCK_SIZE_M, "BLOCK_SIZE_N": BLOCK_SIZE_N},
         ir_nodes=builder.ir_nodes,
     )
-    body = lowering.visit(builder.ir_nodes)
-    assert_subscripts_within_declared_rank(body)
+    lowering.visit(builder.ir_nodes)
+    # Deferred: nothing consumes offs_m here, so no MSL is emitted for it.
+    assert lowering.lines == []
+    assert lowering.element_at(offs_m, (BLOCK_SIZE_M,), ["i"]) == "(m_start + (i + 0))"
+
+    # Forcing the array fallback must still declare/subscript consistently.
+    lowering.lookup(offs_m)
+    assert_subscripts_within_declared_rank("\n".join(lowering.lines))
 
 
 def test_2d_mask_broadcast():
@@ -128,8 +134,18 @@ def test_2d_mask_broadcast():
         },
         ir_nodes=builder.ir_nodes,
     )
-    body = lowering.visit(builder.ir_nodes)
-    assert_subscripts_within_declared_rank(body)
+    lowering.visit(builder.ir_nodes)
+    assert lowering.lines == []
+    assert lowering.element_at(mask_a, (BLOCK_SIZE_M, BLOCK_SIZE_K), ["r", "c"]) == (
+        "(((m_start + (r + 0)) < 100) & ((k + (c + 0)) < 50))"
+    )
+
+    # Materializing the ExpandDimsOp results first makes mask_a's fallback
+    # read real arrays that carry a stride-0 axis -- the original regression.
+    lowering.lookup(offs_m_e)
+    lowering.lookup(offs_k_e)
+    lowering.lookup(mask_a)
+    assert_subscripts_within_declared_rank("\n".join(lowering.lines))
 
 
 if __name__ == "__main__":

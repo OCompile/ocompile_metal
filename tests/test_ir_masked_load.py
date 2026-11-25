@@ -103,10 +103,13 @@ def test_masked_load_default_other():
     assert_subscripts_within_declared_rank(body)
 
     # The final load line must gate on the mask, read through the deferred
-    # AddPtrOp-chain address, and default `other` to 0.0f.
+    # AddPtrOp-chain address, and default `other` to 0.0f -- with the mask
+    # and offsets inlined, never materialized as their own arrays.
     final_line = body.splitlines()[-1]
     assert re.search(r"\btile\d+\[i0\]\[i1\] = ", final_line)
-    assert re.search(r"\(mask_a\d+\[i0\]\[i1\]\) \? \*\(A_ptr \+ ", final_line)
+    assert "(((m_start + (i0 + 0)) < 100) & ((k + (i1 + 0)) < 50))) ? " in final_line
+    assert "*(A_ptr + ((m_start + (i0 + 0)) * stride_am) + ((k + (i1 + 0)) * stride_ak))" in final_line
+    assert "mask_a" not in body
     assert final_line.rstrip(";").endswith("0.0f")
 
 
