@@ -16,44 +16,65 @@ from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
 from mini_triton.signature import ArgSpec
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 
 AXIS_SUFFIX = {0: "x", 1: "y", 2: "z"}
 
 
+@dataclass(frozen=True)
+class KernelAnalysis:
+    """Whole-kernel facts gathered once before lowering; never changes during it."""
+    producers: dict
+    dot_operand_ids: frozenset
+    store_target: Value | None
+    loop_carried_names: frozenset[str]
+
+
+def analyze_kernel(ir_nodes: list) -> KernelAnalysis:
+    dot_operand_ids = set()
+    loop_carried_names = set()
+    store_target = None
+    for node in walk_ops(ir_nodes):
+        if isinstance(node, ForOp):
+            loop_carried_names.update(a.name.lstrip("%") for a in node.iter_args)
+        elif isinstance(node, TileStoreOp):
+            if store_target is not None:
+                raise NotImplementedError(
+                    "MSLLowering supports one tl.store per kernel; found a second store "
+                    f"to {node.ptr.name} after {store_target.name}"
+                )
+            store_target = node.ptr
+        elif isinstance(node, DotOp):
+            # visit_TileLoadOp must know whether its result feeds a DotOp
+            # before lowering the load, which a single forward pass can't tell it.
+            dot_operand_ids.update((id(node.lhs), id(node.rhs)))
+    return KernelAnalysis(
+        producers=build_producer_map(ir_nodes),
+        dot_operand_ids=frozenset(dot_operand_ids),
+        store_target=store_target,
+        loop_carried_names=frozenset(loop_carried_names),
+    )
+
+
 class MSLLowering:
     def __init__(self, arg_names: list[str], constexpr_values: dict, ir_nodes: list):
+        self.analysis = analyze_kernel(ir_nodes)
         self.env: dict[str, str] = {f"%{n}": n for n in arg_names}
         self.lines: list[str] = []
         self.declared: set[str] = set()
         self.constexpr_values = constexpr_values
         self.reduce_result_ids: set = set()
-        self._store_target_value = None
         self._flatten_shapes: list[tuple[int, int]] = []
-        self.dot_operand_ids: set = set()
         self.shared_tile_decls: list[str] = []
         self.deferred: dict = {}
-        self.loop_carried_names: set[str] = set()
-        self.producers = build_producer_map(ir_nodes)
-        for node in walk_ops(ir_nodes):
-            if isinstance(node, ForOp):
-                self.loop_carried_names.update(a.name.lstrip("%") for a in node.iter_args)
-            if isinstance(node, TileStoreOp):
-                self._store_target_value = node.ptr
-            elif isinstance(node, DotOp):
-                # Known ahead of visiting -- visit_TileLoadOp needs to
-                # know whether ITS OWN result will later feed a DotOp
-                # before it decides how to lower the load (cooperative
-                # shared-memory fill vs. the old private-per-thread
-                # copy), which a single forward pass can't tell it.
-                self.dot_operand_ids.add(id(node.lhs))
-                self.dot_operand_ids.add(id(node.rhs))
-        if self._store_target_value is not None and len(self._store_target_value.type.shape) == 2:
+        store_target = self.analysis.store_target
+        if store_target is not None and len(store_target.type.shape) == 2:
             # Prime local_row/local_col at the top level, before any loop body
             # is visited, so the declaration is in scope wherever the store
             # sits -- keyed on the store target's shape alone, not on DotOp
             # presence or how the store pointer was built.
-            self.flatten_index(self._store_target_value.type.shape)
+            self.flatten_index(store_target.type.shape)
 
     @contextmanager
     def _nested_block(self):
@@ -129,7 +150,7 @@ class MSLLowering:
         for v in operands:
             if v.is_constexpr or v.name in self.deferred:
                 continue
-            if self._msl_name(v) in self.loop_carried_names:
+            if self._msl_name(v) in self.analysis.loop_carried_names:
                 return False
         return True
 
@@ -176,9 +197,9 @@ class MSLLowering:
         self.lines.append(f"for (int kk = 0; kk < {K}; kk++) {dst} += {lhs}[{local_row}][kk] * {rhs}[kk][{local_col}];")
         # lhs/rhs came from the cooperative shared-memory fill in
         # visit_TileLoadOp (any DotOp operand always does, by construction
-        # of self.dot_operand_ids) -- every thread must finish reading the
-        # current k-chunk here before the next iteration's fill overwrites
-        # the same shared arrays.
+        # of self.analysis.dot_operand_ids) -- every thread must finish
+        # reading the current k-chunk here before the next iteration's fill
+        # overwrites the same shared arrays.
         self.lines.append("threadgroup_barrier(mem_flags::mem_threadgroup);")
 
     
@@ -248,7 +269,7 @@ class MSLLowering:
         offsets = []
         val = ptr_value
         while True:
-            producer = self.producers.get(id(val))
+            producer = self.analysis.producers.get(id(val))
             if isinstance(producer, AddPtrOp) and producer.offsets.type.tile_kind == "array":
                 offsets.append(producer.offsets)
                 val = producer.ptr
@@ -425,7 +446,7 @@ class MSLLowering:
         # looks one hop back (the slice's own producer), not the full
         # trace_to_root chain -- sufficient for a direct A_ptr[...]-style
         # slice, not for a slice-of-a-slice.
-        producer = self.producers.get(id(ptr_value))
+        producer = self.analysis.producers.get(id(ptr_value))
         bounds = None
         if isinstance(producer, TileSliceViewOp):
             base_shape = producer.source.type.shape
@@ -487,7 +508,7 @@ class MSLLowering:
                 terms.append(mask_expr)
             return " && ".join(terms) if terms else None
 
-        if len(shape) == 2 and id(op.result) in self.dot_operand_ids:
+        if len(shape) == 2 and id(op.result) in self.analysis.dot_operand_ids:
             # Cooperative fill: the whole threadgroup fills ONE shared copy
             # of this tile together (a grid-stride loop over
             # thread_index_in_threadgroup, each thread writing a handful of
@@ -611,7 +632,7 @@ class MSLLowering:
         dst = self.define(op.result)
         base = self.lookup(op.source)
         strides = op.result.type.strides   # same per-axis strides as the base buffer
-        is_store_target = op.result is self._store_target_value
+        is_store_target = op.result is self.analysis.store_target
 
         terms = []
         axis = 0
