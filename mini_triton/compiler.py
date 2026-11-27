@@ -1278,14 +1278,24 @@ def infer_threads_per_threadgroup(constexpr_values: dict[str, int | str | bool])
     unrecognized kernel: a wrong dispatched thread count is wasted work at
     best and a correctness bug at worst, so an unrecognized naming
     convention needs to be taught here explicitly, not silently assumed."""
+    matches = {}
     if "BLOCK_SIZE" in constexpr_values:
-        return constexpr_values["BLOCK_SIZE"]
+        matches["BLOCK_SIZE"] = constexpr_values["BLOCK_SIZE"]
     if "BLOCK_SIZE_M" in constexpr_values and "BLOCK_SIZE_N" in constexpr_values:
         # Blocked-tile kernels (M4 flatten): one thread per output element
         # within the tile, not a single flat BLOCK_SIZE.
-        return constexpr_values["BLOCK_SIZE_M"] * constexpr_values["BLOCK_SIZE_N"]
+        matches["BLOCK_SIZE_M * BLOCK_SIZE_N"] = constexpr_values["BLOCK_SIZE_M"] * constexpr_values["BLOCK_SIZE_N"]
     if "BLOCK_N" in constexpr_values:
-        return constexpr_values["BLOCK_N"]
+        matches["BLOCK_N"] = constexpr_values["BLOCK_N"]
+    if len(matches) > 1:
+        # Any one of these could be an unrelated constexpr that happens to
+        # share a conventional name; picking by priority would be a silent guess.
+        raise NotImplementedError(
+            f"infer_threads_per_threadgroup found more than one block-size convention "
+            f"({', '.join(matches)}) -- ambiguous thread count."
+        )
+    if matches:
+        return next(iter(matches.values()))
     raise NotImplementedError(
         f"infer_threads_per_threadgroup doesn't recognize a block-size constexpr "
         f"in {sorted(constexpr_values)} -- teach it this kernel's naming convention."
