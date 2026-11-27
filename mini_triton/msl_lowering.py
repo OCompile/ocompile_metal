@@ -85,6 +85,23 @@ class FlattenMapping:
             f"uint {col} = thread_index_in_threadgroup % {cols};",
         ]
 
+    def range_element(self, start: int) -> str:
+        """This thread's element of a range whose length equals num_threads."""
+        return f"thread_index_in_threadgroup + ({start})"
+
+    def cooperative_loop(self, shape: tuple[int, int]) -> list[str]:
+        """Opening lines of a loop where the whole threadgroup covers every
+        (r, c) of a 2D tile, each thread taking every num_threads-th element.
+        The caller writes the body and the closing brace."""
+        rows, cols = shape
+        return [
+            f"for (int lin = thread_index_in_threadgroup; lin < {rows * cols}; lin += {self.num_threads}) {{",
+            f"    int r = lin / {cols};",
+            f"    int c = lin % {cols};",
+        ]
+
+    leader_condition = "thread_index_in_threadgroup == 0"
+
 
 class MSLLowering:
     def __init__(self, arg_names: list[str], constexpr_values: dict, ir_nodes: list):
@@ -222,7 +239,7 @@ class MSLLowering:
     def visit_MakeRangeOp(self, op: MakeRangeOp):
         dst = self.define(op.result)
         if op.result.type.tile_kind == "scalar":
-            self.lines.append(f"int {dst} = thread_index_in_threadgroup + ({op.start});")
+            self.lines.append(f"int {dst} = {self.mapping.range_element(op.start)};")
         else:
             self.deferred[op.result.name] = lambda idx: f"({idx[0]} + {op.start})"
     
@@ -527,14 +544,10 @@ class MSLLowering:
             self.shared_tile_decls.append(f"threadgroup {dtype} {shared_name}{dims};")
             self.env[op.result.name] = shared_name  # visit_DotOp's lookup() resolves here transparently
 
-            num_threads = self.mapping.num_threads
-            total = shape[0] * shape[1]
             cond = guard(["r", "c"])
             access = access_at(["r", "c"])
             assign = access if cond is None else f"({cond}) ? {access} : {other_expr}"
-            self.lines.append(f"for (int lin = thread_index_in_threadgroup; lin < {total}; lin += {num_threads}) {{")
-            self.lines.append(f"    int r = lin / {shape[1]};")
-            self.lines.append(f"    int c = lin % {shape[1]};")
+            self.lines.extend(self.mapping.cooperative_loop(shape))
             self.lines.append(f"    {shared_name}[r][c] = {assign};")
             self.lines.append("}")
             self.lines.append("threadgroup_barrier(mem_flags::mem_threadgroup);")
@@ -673,7 +686,7 @@ class MSLLowering:
                 mask_expr = self.lookup(op.mask)
                 store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
             if id(op.value) in self.reduce_result_ids:
-                self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
+                self.lines.append(f"if ({self.mapping.leader_condition}) {{ {store_stmt} }}")
             else:
                 self.lines.append(store_stmt)
             return
