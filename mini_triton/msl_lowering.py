@@ -57,14 +57,19 @@ def analyze_kernel(ir_nodes: list) -> KernelAnalysis:
     )
 
 
+class FlattenMapping:
+    def __init__(self, constexpr_values: dict):
+        self.num_threads = infer_threads_per_threadgroup(constexpr_values)
+
+
 class MSLLowering:
     def __init__(self, arg_names: list[str], constexpr_values: dict, ir_nodes: list):
         self.analysis = analyze_kernel(ir_nodes)
         self.env: dict[str, str] = {f"%{n}": n for n in arg_names}
         self.lines: list[str] = []
         self.declared: set[str] = set()
-        self.constexpr_values = constexpr_values
         self.reduce_result_ids: set = set()
+        self.mapping = FlattenMapping(constexpr_values)
         self._flatten_shapes: list[tuple[int, int]] = []
         self.shared_tile_decls: list[str] = []
         self.deferred: dict = {}
@@ -521,7 +526,7 @@ class MSLLowering:
             self.shared_tile_decls.append(f"threadgroup {dtype} {shared_name}{dims};")
             self.env[op.result.name] = shared_name  # visit_DotOp's lookup() resolves here transparently
 
-            num_threads = infer_threads_per_threadgroup(self.constexpr_values)
+            num_threads = self.mapping.num_threads
             total = shape[0] * shape[1]
             cond = guard(["r", "c"])
             access = access_at(["r", "c"])
@@ -560,7 +565,7 @@ class MSLLowering:
 
         self.reduce_result_ids.add(id(op.result))
         fn = {"sum": "mt_block_sum", "max": "mt_block_max"}[op.kind]
-        block_size = infer_threads_per_threadgroup(self.constexpr_values)
+        block_size = self.mapping.num_threads
         num_simd_groups = (block_size + 31) // 32
 
         self.assign(
