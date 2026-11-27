@@ -58,28 +58,44 @@ def analyze_kernel(ir_nodes: list) -> KernelAnalysis:
 
 
 class FlattenMapping:
-    def __init__(self, constexpr_values: dict):
+    """One output element per thread: thread i owns element (i // cols, i % cols)
+    of a 2D tile."""
+
+    def __init__(self, constexpr_values: dict, store_target: Value | None):
         self.num_threads = infer_threads_per_threadgroup(constexpr_values)
+        self._tile_shapes: list[tuple[int, int]] = []
+        self.prologue: list[str] = []
+        if store_target is not None and len(store_target.type.shape) == 2:
+            # Declared before any loop body is visited, so the names are in
+            # scope wherever the store sits.
+            _, _, self.prologue = self.tile_position(store_target.type.shape)
+
+    def tile_position(self, shape: tuple[int, int]) -> tuple[str, str, list[str]]:
+        """This thread's (row, col) names in a 2D tile of `shape`, plus the
+        declaration lines to emit the first time that shape is seen ([] after)."""
+        if shape in self._tile_shapes:
+            idx = self._tile_shapes.index(shape)
+            return f"local_row_{idx}", f"local_col_{idx}", []
+        idx = len(self._tile_shapes)
+        self._tile_shapes.append(shape)
+        _, cols = shape
+        row, col = f"local_row_{idx}", f"local_col_{idx}"
+        return row, col, [
+            f"uint {row} = thread_index_in_threadgroup / {cols};",
+            f"uint {col} = thread_index_in_threadgroup % {cols};",
+        ]
 
 
 class MSLLowering:
     def __init__(self, arg_names: list[str], constexpr_values: dict, ir_nodes: list):
         self.analysis = analyze_kernel(ir_nodes)
+        self.mapping = FlattenMapping(constexpr_values, self.analysis.store_target)
         self.env: dict[str, str] = {f"%{n}": n for n in arg_names}
-        self.lines: list[str] = []
+        self.lines: list[str] = list(self.mapping.prologue)
         self.declared: set[str] = set()
         self.reduce_result_ids: set = set()
-        self.mapping = FlattenMapping(constexpr_values)
-        self._flatten_shapes: list[tuple[int, int]] = []
         self.shared_tile_decls: list[str] = []
         self.deferred: dict = {}
-        store_target = self.analysis.store_target
-        if store_target is not None and len(store_target.type.shape) == 2:
-            # Prime local_row/local_col at the top level, before any loop body
-            # is visited, so the declaration is in scope wherever the store
-            # sits -- keyed on the store target's shape alone, not on DotOp
-            # presence or how the store pointer was built.
-            self.flatten_index(store_target.type.shape)
 
     @contextmanager
     def _nested_block(self):
@@ -93,24 +109,9 @@ class MSLLowering:
             self.lines.extend(f"    {line}" for line in inner_lines)   # <- runs on exit
 
     def flatten_index(self, shape):
-        """Decodes this thread's (row, col) position within a 2D output
-        tile from thread_index_in_threadgroup. Memoized -- only the first
-        call (triggered by the store-target pre-scan in __init__) actually
-        emits the declaration; later calls (from visit_DotOp, and from
-        visit_TileSliceViewOp for the store address) just return the same
-        two names. Each distinct shape gets its own uniquely-named pair,
-        declared once and reused -- two targets sharing a shape collapse
-        onto the same names; different shapes each get their own."""
-        if shape in self._flatten_shapes:
-            idx = self._flatten_shapes.index(shape)
-            return f"local_row_{idx}", f"local_col_{idx}"
-        idx = len(self._flatten_shapes)
-        self._flatten_shapes.append(shape)
-        _, cols = shape
-        row_name, col_name = f"local_row_{idx}", f"local_col_{idx}"
-        self.lines.append(f"uint {row_name} = thread_index_in_threadgroup / {cols};")
-        self.lines.append(f"uint {col_name} = thread_index_in_threadgroup % {cols};")
-        return row_name, col_name
+        row, col, decls = self.mapping.tile_position(shape)
+        self.lines.extend(decls)
+        return row, col
 
     def define(self, v: Value) -> str:
         """Registers v's MSL variable name (the first time it's produced)
