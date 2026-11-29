@@ -57,62 +57,24 @@ def analyze_kernel(ir_nodes: list) -> KernelAnalysis:
     )
 
 
-class FlattenMapping:
-    """One output element per thread: thread i owns element (i // cols, i % cols)
-    of a 2D tile."""
-
-    def __init__(self, constexpr_values: dict, store_target: Value | None):
-        self.num_threads = infer_threads_per_threadgroup(constexpr_values)
-        self._tile_shapes: list[tuple[int, int]] = []
-        self.prologue: list[str] = []
-        if store_target is not None and len(store_target.type.shape) == 2:
-            # Declared before any loop body is visited, so the names are in
-            # scope wherever the store sits.
-            _, _, self.prologue = self.tile_position(store_target.type.shape)
-
-    def tile_position(self, shape: tuple[int, int]) -> tuple[str, str, list[str]]:
-        """This thread's (row, col) names in a 2D tile of `shape`, plus the
-        declaration lines to emit the first time that shape is seen ([] after)."""
-        if shape in self._tile_shapes:
-            idx = self._tile_shapes.index(shape)
-            return f"local_row_{idx}", f"local_col_{idx}", []
-        idx = len(self._tile_shapes)
-        self._tile_shapes.append(shape)
-        _, cols = shape
-        row, col = f"local_row_{idx}", f"local_col_{idx}"
-        return row, col, [
-            f"uint {row} = thread_index_in_threadgroup / {cols};",
-            f"uint {col} = thread_index_in_threadgroup % {cols};",
-        ]
-
-    def range_element(self, start: int) -> str:
-        """This thread's element of a range whose length equals num_threads."""
-        return f"thread_index_in_threadgroup + ({start})"
-
-    def cooperative_loop(self, shape: tuple[int, int]) -> list[str]:
-        """Opening lines of a loop where the whole threadgroup covers every
-        (r, c) of a 2D tile, each thread taking every num_threads-th element.
-        The caller writes the body and the closing brace."""
-        rows, cols = shape
-        return [
-            f"for (int lin = thread_index_in_threadgroup; lin < {rows * cols}; lin += {self.num_threads}) {{",
-            f"    int r = lin / {cols};",
-            f"    int c = lin % {cols};",
-        ]
-
-    leader_condition = "thread_index_in_threadgroup == 0"
-
-
 class MSLLowering:
     def __init__(self, arg_names: list[str], constexpr_values: dict, ir_nodes: list):
         self.analysis = analyze_kernel(ir_nodes)
-        self.mapping = FlattenMapping(constexpr_values, self.analysis.store_target)
         self.env: dict[str, str] = {f"%{n}": n for n in arg_names}
-        self.lines: list[str] = list(self.mapping.prologue)
+        self.lines: list[str] = []
         self.declared: set[str] = set()
+        self.constexpr_values = constexpr_values
         self.reduce_result_ids: set = set()
+        self._flatten_shapes: list[tuple[int, int]] = []
         self.shared_tile_decls: list[str] = []
         self.deferred: dict = {}
+        store_target = self.analysis.store_target
+        if store_target is not None and len(store_target.type.shape) == 2:
+            # Prime local_row/local_col at the top level, before any loop body
+            # is visited, so the declaration is in scope wherever the store
+            # sits -- keyed on the store target's shape alone, not on DotOp
+            # presence or how the store pointer was built.
+            self.flatten_index(store_target.type.shape)
 
     @contextmanager
     def _nested_block(self):
@@ -126,9 +88,24 @@ class MSLLowering:
             self.lines.extend(f"    {line}" for line in inner_lines)   # <- runs on exit
 
     def flatten_index(self, shape):
-        row, col, decls = self.mapping.tile_position(shape)
-        self.lines.extend(decls)
-        return row, col
+        """Decodes this thread's (row, col) position within a 2D output
+        tile from thread_index_in_threadgroup. Memoized -- only the first
+        call (triggered by the store-target pre-scan in __init__) actually
+        emits the declaration; later calls (from visit_DotOp, and from
+        visit_TileSliceViewOp for the store address) just return the same
+        two names. Each distinct shape gets its own uniquely-named pair,
+        declared once and reused -- two targets sharing a shape collapse
+        onto the same names; different shapes each get their own."""
+        if shape in self._flatten_shapes:
+            idx = self._flatten_shapes.index(shape)
+            return f"local_row_{idx}", f"local_col_{idx}"
+        idx = len(self._flatten_shapes)
+        self._flatten_shapes.append(shape)
+        _, cols = shape
+        row_name, col_name = f"local_row_{idx}", f"local_col_{idx}"
+        self.lines.append(f"uint {row_name} = thread_index_in_threadgroup / {cols};")
+        self.lines.append(f"uint {col_name} = thread_index_in_threadgroup % {cols};")
+        return row_name, col_name
 
     def define(self, v: Value) -> str:
         """Registers v's MSL variable name (the first time it's produced)
@@ -239,7 +216,7 @@ class MSLLowering:
     def visit_MakeRangeOp(self, op: MakeRangeOp):
         dst = self.define(op.result)
         if op.result.type.tile_kind == "scalar":
-            self.lines.append(f"int {dst} = {self.mapping.range_element(op.start)};")
+            self.lines.append(f"int {dst} = thread_index_in_threadgroup + ({op.start});")
         else:
             self.deferred[op.result.name] = lambda idx: f"({idx[0]} + {op.start})"
     
@@ -544,10 +521,14 @@ class MSLLowering:
             self.shared_tile_decls.append(f"threadgroup {dtype} {shared_name}{dims};")
             self.env[op.result.name] = shared_name  # visit_DotOp's lookup() resolves here transparently
 
+            num_threads = infer_threads_per_threadgroup(self.constexpr_values)
+            total = shape[0] * shape[1]
             cond = guard(["r", "c"])
             access = access_at(["r", "c"])
             assign = access if cond is None else f"({cond}) ? {access} : {other_expr}"
-            self.lines.extend(self.mapping.cooperative_loop(shape))
+            self.lines.append(f"for (int lin = thread_index_in_threadgroup; lin < {total}; lin += {num_threads}) {{")
+            self.lines.append(f"    int r = lin / {shape[1]};")
+            self.lines.append(f"    int c = lin % {shape[1]};")
             self.lines.append(f"    {shared_name}[r][c] = {assign};")
             self.lines.append("}")
             self.lines.append("threadgroup_barrier(mem_flags::mem_threadgroup);")
@@ -579,7 +560,7 @@ class MSLLowering:
 
         self.reduce_result_ids.add(id(op.result))
         fn = {"sum": "mt_block_sum", "max": "mt_block_max"}[op.kind]
-        block_size = self.mapping.num_threads
+        block_size = infer_threads_per_threadgroup(self.constexpr_values)
         num_simd_groups = (block_size + 31) // 32
 
         self.assign(
@@ -686,7 +667,7 @@ class MSLLowering:
                 mask_expr = self.lookup(op.mask)
                 store_stmt = f"if ({mask_expr}) {{ {store_stmt} }}"
             if id(op.value) in self.reduce_result_ids:
-                self.lines.append(f"if ({self.mapping.leader_condition}) {{ {store_stmt} }}")
+                self.lines.append(f"if (thread_index_in_threadgroup == 0) {{ {store_stmt} }}")
             else:
                 self.lines.append(store_stmt)
             return
