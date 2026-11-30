@@ -1,6 +1,6 @@
 import torch
-import mini_triton.language as tl
-from mini_triton.jit import jit
+import ocompile_metal.language as tl
+from ocompile_metal.jit import jit
 
 
 @jit

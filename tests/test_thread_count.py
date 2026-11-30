@@ -1,6 +1,6 @@
 import pytest
 
-from mini_triton.compiler import infer_threads_per_threadgroup
+from ocompile_metal.compiler import infer_threads_per_threadgroup
 
 
 def test_single_convention():

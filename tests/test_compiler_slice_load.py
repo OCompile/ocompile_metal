@@ -3,10 +3,10 @@ import inspect
 
 import torch
 
-import mini_triton.language as tl
-from mini_triton.compiler import IRBuilder
-from mini_triton.ir import TileSliceViewOp, TileLoadOp, TileBinOp, ForOp, IfOp, ZerosOp, DotOp, TileStoreOp
-from mini_triton.signature import get_kernel_param_types, build_tile_signature
+import ocompile_metal.language as tl
+from ocompile_metal.compiler import IRBuilder
+from ocompile_metal.ir import TileSliceViewOp, TileLoadOp, TileBinOp, ForOp, IfOp, ZerosOp, DotOp, TileStoreOp
+from ocompile_metal.signature import get_kernel_param_types, build_tile_signature
 
 
 def slice_load(A_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):

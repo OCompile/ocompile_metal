@@ -1,7 +1,7 @@
-# mini_triton/jit_old.py
+# ocompile_metal/jit_old.py
 """
 Frozen AST-direct @jit path (straight to MSLVisitor, no IR). Kept as a
-working reference now that mini_triton/jit.py is IR-backed
+working reference now that ocompile_metal/jit.py is IR-backed
 (IRBuilder -> mark_writable_pointers -> MSLLowering) instead.
 """
 import ast
@@ -9,8 +9,8 @@ import inspect
 import hashlib  
 import torch
 from typing import Optional, TypeVar, Callable, Generic
-from mini_triton.compiler import compile_kernel, generate_msl, generate_objc_harness, infer_threads_per_threadgroup
-from mini_triton.signature import get_kernel_param_types, build_signature
+from ocompile_metal.compiler import compile_kernel, generate_msl, generate_objc_harness, infer_threads_per_threadgroup
+from ocompile_metal.signature import get_kernel_param_types, build_signature
 
 T = TypeVar("T")
 
@@ -105,7 +105,7 @@ class MiniJITFunction(Generic[T]):
 
 def jit(fn: Optional[T] = None) -> MiniJITFunction[T] | Callable[[T], MiniJITFunction[T]]:
     """
-    Decorator for JIT-compiling a function using the Mini-Triton compiler.
+    Decorator for JIT-compiling a function using the ocompile_metal compiler.
     """
     def decorator(func: T) -> MiniJITFunction[T]:
         assert callable(func)
