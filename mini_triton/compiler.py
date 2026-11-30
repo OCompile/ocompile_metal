@@ -1267,11 +1267,9 @@ def generate_msl(
 
 def infer_threads_per_threadgroup(constexpr_values: dict[str, int | str | bool]) -> int:
     """How many threads a kernel's threadgroup actually needs, inferred from
-    its constexpr naming convention. Shared by generate_objc_harness (sets
-    the real dispatched thread count) and any lowering that needs the same
-    number for a cross-thread reduction (e.g. num_simd_groups) -- one place
-    to recognize a convention, instead of two copies silently guessing
-    differently. Raises rather than defaulting to a guess for an
+    its constexpr naming convention. Called via resolve_num_threads, whose
+    result the IR builder, lowering and dispatch harness all share, so they
+    can't disagree. Raises rather than defaulting to a guess for an
     unrecognized kernel: a wrong dispatched thread count is wasted work at
     best and a correctness bug at worst, so an unrecognized naming
     convention needs to be taught here explicitly, not silently assumed."""
