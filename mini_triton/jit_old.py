@@ -9,7 +9,7 @@ import inspect
 import hashlib  
 import torch
 from typing import Optional, TypeVar, Callable, Generic
-from mini_triton.compiler import compile_kernel, generate_msl, generate_objc_harness
+from mini_triton.compiler import compile_kernel, generate_msl, generate_objc_harness, infer_threads_per_threadgroup
 from mini_triton.signature import get_kernel_param_types, build_signature
 
 T = TypeVar("T")
@@ -69,7 +69,9 @@ class MiniJITFunction(Generic[T]):
         # 5. Fetch or Compile
         if hash_id not in self.kernel_cache:
             msl_code = generate_msl(self.fn_def, arg_specs, constexpr_values)
-            cpp_source = generate_objc_harness(msl_code, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
+            cpp_source = generate_objc_harness(
+                msl_code, arg_specs, infer_threads_per_threadgroup(constexpr_values), kernel_name=self.fn.__name__
+            )
             compiled_kernel = compile_kernel(cpp_source, kernel_name=self.fn.__name__)
             self.kernel_cache[hash_id] = compiled_kernel
 

@@ -60,7 +60,7 @@ def test_addptr_chain_shape_unification():
     # uses: x_ptr's own shape is its full buffer extent (bookkeeping, since
     # it's tile_kind="scalar"), not a tile shape -- must NOT be unified
     # against offsets' shape.
-    builder = IRBuilder(func=None, initial_symbol_table={"BLOCK_SIZE": const("BLOCK_SIZE", 64)})
+    builder = IRBuilder(func=None, initial_symbol_table={"BLOCK_SIZE": const("BLOCK_SIZE", 64)}, num_threads=64)
     x_ptr = Value(name="%x_ptr", type=TileType(dtype="float32", shape=(300,), memory_space="device"))
     builder.symbol_table["x_ptr"] = x_ptr
     offsets = builder.make_range(0, 32)  # != BLOCK_SIZE (64) -> materializes as a real array
@@ -77,7 +77,7 @@ def test_addptr_chain_shape_unification():
         "BLOCK_SIZE_M": const("BLOCK_SIZE_M", BLOCK_SIZE_M),
         "BLOCK_SIZE_N": const("BLOCK_SIZE_N", BLOCK_SIZE_M),
         "BLOCK_SIZE_K": const("BLOCK_SIZE_K", BLOCK_SIZE_K),
-    })
+    }, num_threads=BLOCK_SIZE_M * BLOCK_SIZE_M)
     A_ptr = Value(name="%A_ptr", type=TileType(dtype="float32", shape=(100, 50), memory_space="device"))
     builder2.symbol_table["A_ptr"] = A_ptr
     m_start = Value(name="%m_start", type=TileType(dtype="int32"))
@@ -106,7 +106,7 @@ def test_addptr_chain_shape_unification():
 
     lowering = MSLLowering(
         arg_names=["A_ptr", "m_start", "k", "stride_am", "stride_ak"],
-        constexpr_values={"BLOCK_SIZE_M": BLOCK_SIZE_M, "BLOCK_SIZE_N": BLOCK_SIZE_M, "BLOCK_SIZE_K": BLOCK_SIZE_K},
+        num_threads=BLOCK_SIZE_M * BLOCK_SIZE_M,
         ir_nodes=builder2.ir_nodes,
     )
     body = lowering.visit(builder2.ir_nodes)

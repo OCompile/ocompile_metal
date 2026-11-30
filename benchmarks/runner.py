@@ -15,7 +15,7 @@ from typing import Callable
 import torch
 
 from benchmarks.cases import BENCH_CASES, BenchCase
-from mini_triton.compiler import IRBuilder, generate_objc_harness, compile_kernel
+from mini_triton.compiler import IRBuilder, generate_objc_harness, compile_kernel, resolve_num_threads
 from mini_triton.msl_lowering import generate_msl
 from mini_triton.signature import build_signature, build_tile_signature, mark_writable_pointers
 
@@ -51,16 +51,17 @@ def time_compile_stages(case: BenchCase) -> dict:
     constexpr_names = kernel_fn.constexpr_names
 
     t0 = time.perf_counter()
+    num_threads = resolve_num_threads(constexpr_values, None)
     arg_specs = build_signature(runtime_names, runtime_values)
     initial_symbol_table = build_tile_signature(runtime_names, runtime_values, constexpr_names, constexpr_values)
     t1 = time.perf_counter()
 
-    ir_nodes = IRBuilder(kernel_fn.fn, initial_symbol_table).build()
+    ir_nodes = IRBuilder(kernel_fn.fn, initial_symbol_table, num_threads).build()
     mark_writable_pointers(arg_specs, ir_nodes)
     t2 = time.perf_counter()
 
-    msl_code = generate_msl(ir_nodes, arg_specs, constexpr_values, kernel_name=kernel_fn.fn.__name__)
-    cpp_source = generate_objc_harness(msl_code, arg_specs, constexpr_values, kernel_name=kernel_fn.fn.__name__)
+    msl_code = generate_msl(ir_nodes, arg_specs, num_threads, kernel_name=kernel_fn.fn.__name__)
+    cpp_source = generate_objc_harness(msl_code, arg_specs, num_threads, kernel_name=kernel_fn.fn.__name__)
     t3 = time.perf_counter()
 
     compiled = compile_kernel(cpp_source, kernel_name=kernel_fn.fn.__name__)

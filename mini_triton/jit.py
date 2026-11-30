@@ -10,7 +10,7 @@ import inspect
 import hashlib
 import torch
 from typing import Optional, TypeVar, Callable, Generic
-from mini_triton.compiler import IRBuilder, compile_kernel, generate_objc_harness
+from mini_triton.compiler import IRBuilder, compile_kernel, generate_objc_harness, resolve_num_threads
 from mini_triton.msl_lowering import generate_msl
 from mini_triton.signature import get_kernel_param_types, build_signature, build_tile_signature, mark_writable_pointers
 
@@ -39,6 +39,8 @@ class MiniJITFunction(Generic[T]):
         return launcher
 
     def run(self, grid, *args, **kwargs):
+        num_warps = kwargs.pop("num_warps", None)
+
         # 1. Map incoming *args and **kwargs to all named parameters
         bound_args = {}
         for name, val in zip(self.all_param_names[:len(args)], args):
@@ -62,6 +64,8 @@ class MiniJITFunction(Generic[T]):
 
         for k, v in sorted(constexpr_values.items()):
             cache_parts.append(f"constexpr:{k}={v}")
+        num_threads = resolve_num_threads(constexpr_values, num_warps)
+        cache_parts.append(f"num_threads={num_threads}")
 
         cache_key = "_".join(cache_parts)
         hash_id = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
@@ -71,11 +75,11 @@ class MiniJITFunction(Generic[T]):
             initial_symbol_table = build_tile_signature(
                 self.runtime_names, runtime_values, self.constexpr_names, constexpr_values
             )
-            ir_nodes = IRBuilder(self.fn, initial_symbol_table).build()
+            ir_nodes = IRBuilder(self.fn, initial_symbol_table, num_threads).build()
             mark_writable_pointers(arg_specs, ir_nodes)
 
-            msl_code = generate_msl(ir_nodes, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
-            cpp_source = generate_objc_harness(msl_code, arg_specs, constexpr_values, kernel_name=self.fn.__name__)
+            msl_code = generate_msl(ir_nodes, arg_specs, num_threads, kernel_name=self.fn.__name__)
+            cpp_source = generate_objc_harness(msl_code, arg_specs, num_threads, kernel_name=self.fn.__name__)
             compiled_kernel = compile_kernel(cpp_source, kernel_name=self.fn.__name__)
             self.kernel_cache[hash_id] = compiled_kernel
 

@@ -70,7 +70,7 @@ def _setup(BLOCK_SIZE_M, BLOCK_SIZE_K, M, K):
         "BLOCK_SIZE_N": const("BLOCK_SIZE_N", BLOCK_SIZE_M),
         "BLOCK_SIZE_K": const("BLOCK_SIZE_K", BLOCK_SIZE_K),
     }
-    builder = IRBuilder(func=None, initial_symbol_table=symbol_table)
+    builder = IRBuilder(func=None, initial_symbol_table=symbol_table, num_threads=BLOCK_SIZE_M * BLOCK_SIZE_M)
     A_ptr = Value(name="%A_ptr", type=TileType(dtype="float32", shape=(M, K), memory_space="device"))
     m_start = Value(name="%m_start", type=TileType(dtype="int32"))
     k_val = Value(name="%k", type=TileType(dtype="int32"))
@@ -96,7 +96,7 @@ def test_masked_load_default_other():
 
     lowering = MSLLowering(
         arg_names=["A_ptr", "m_start", "k", "stride_am", "stride_ak"],
-        constexpr_values={"BLOCK_SIZE_M": BLOCK_SIZE_M, "BLOCK_SIZE_N": BLOCK_SIZE_M, "BLOCK_SIZE_K": BLOCK_SIZE_K},
+        num_threads=BLOCK_SIZE_M * BLOCK_SIZE_M,
         ir_nodes=builder.ir_nodes,
     )
     body = lowering.visit(builder.ir_nodes)
@@ -127,7 +127,7 @@ def test_masked_load_explicit_other():
 
     lowering = MSLLowering(
         arg_names=["A_ptr", "m_start", "k", "stride_am", "stride_ak"],
-        constexpr_values={"BLOCK_SIZE_M": BLOCK_SIZE_M, "BLOCK_SIZE_N": BLOCK_SIZE_M, "BLOCK_SIZE_K": BLOCK_SIZE_K},
+        num_threads=BLOCK_SIZE_M * BLOCK_SIZE_M,
         ir_nodes=builder.ir_nodes,
     )
     body = lowering.visit(builder.ir_nodes)
