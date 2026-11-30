@@ -37,7 +37,7 @@ def test_masked_store_through_addptr_chain():
         "BLOCK_SIZE_M": const("BLOCK_SIZE_M", BLOCK_SIZE_M),
         "BLOCK_SIZE_N": const("BLOCK_SIZE_N", BLOCK_SIZE_N),
     }
-    builder = IRBuilder(func=None, initial_symbol_table=symbol_table)
+    builder = IRBuilder(func=None, initial_symbol_table=symbol_table, num_threads=BLOCK_SIZE_M * BLOCK_SIZE_N)
 
     C_ptr = Value(name="%C_ptr", type=TileType(dtype="float32", shape=(M, N), memory_space="device"))
     m_start = Value(name="%m_start", type=TileType(dtype="int32"))
@@ -70,7 +70,7 @@ def test_masked_store_through_addptr_chain():
 
     lowering = MSLLowering(
         arg_names=["C_ptr", "m_start", "n_start", "stride_cm", "stride_cn"],
-        constexpr_values={"BLOCK_SIZE_M": BLOCK_SIZE_M, "BLOCK_SIZE_N": BLOCK_SIZE_N},
+        num_threads=BLOCK_SIZE_M * BLOCK_SIZE_N,
         ir_nodes=builder.ir_nodes,
     )
     body = lowering.visit(builder.ir_nodes)

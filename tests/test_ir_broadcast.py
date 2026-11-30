@@ -65,7 +65,7 @@ def test_scalar_into_array_broadcast_1d():
         "BLOCK_SIZE_M": const("BLOCK_SIZE_M", BLOCK_SIZE_M),
         "BLOCK_SIZE_N": const("BLOCK_SIZE_N", BLOCK_SIZE_N),
     }
-    builder = IRBuilder(func=None, initial_symbol_table=symbol_table)
+    builder = IRBuilder(func=None, initial_symbol_table=symbol_table, num_threads=BLOCK_SIZE_M * BLOCK_SIZE_N)
     m_start = Value(name="%m_start", type=TileType(dtype="int32"))
     builder.symbol_table["m_start"] = m_start
 
@@ -78,7 +78,7 @@ def test_scalar_into_array_broadcast_1d():
 
     lowering = MSLLowering(
         arg_names=["m_start"],
-        constexpr_values={"BLOCK_SIZE_M": BLOCK_SIZE_M, "BLOCK_SIZE_N": BLOCK_SIZE_N},
+        num_threads=BLOCK_SIZE_M * BLOCK_SIZE_N,
         ir_nodes=builder.ir_nodes,
     )
     lowering.visit(builder.ir_nodes)
@@ -104,7 +104,7 @@ def test_2d_mask_broadcast():
         "BLOCK_SIZE_N": const("BLOCK_SIZE_N", BLOCK_SIZE_N),
         "BLOCK_SIZE_K": const("BLOCK_SIZE_K", BLOCK_SIZE_K),
     }
-    builder = IRBuilder(func=None, initial_symbol_table=symbol_table)
+    builder = IRBuilder(func=None, initial_symbol_table=symbol_table, num_threads=BLOCK_SIZE_M * BLOCK_SIZE_N)
     m_start = Value(name="%m_start", type=TileType(dtype="int32"))
     k_val = Value(name="%k", type=TileType(dtype="int32"))
     builder.symbol_table["m_start"] = m_start
@@ -129,9 +129,7 @@ def test_2d_mask_broadcast():
 
     lowering = MSLLowering(
         arg_names=["m_start", "k"],
-        constexpr_values={
-            "BLOCK_SIZE_M": BLOCK_SIZE_M, "BLOCK_SIZE_N": BLOCK_SIZE_N, "BLOCK_SIZE_K": BLOCK_SIZE_K,
-        },
+        num_threads=BLOCK_SIZE_M * BLOCK_SIZE_N,
         ir_nodes=builder.ir_nodes,
     )
     lowering.visit(builder.ir_nodes)

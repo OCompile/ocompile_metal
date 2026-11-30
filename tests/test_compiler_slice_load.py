@@ -62,18 +62,18 @@ def matmul_blocked(
             tl.store(c_slice, acc)
 
 
-def make_builder(func, runtime_values: tuple, constexpr_values: dict) -> IRBuilder:
+def make_builder(func, runtime_values: tuple, constexpr_values: dict, num_threads: int) -> IRBuilder:
     fn_def = ast.parse(inspect.getsource(func)).body[0]
     runtime_names, constexpr_names = get_kernel_param_types(fn_def)
     initial_symbol_table = build_tile_signature(
         runtime_names, runtime_values, constexpr_names, constexpr_values
     )
-    return IRBuilder(func, initial_symbol_table)
+    return IRBuilder(func, initial_symbol_table, num_threads)
 
 
 def test_slice_then_load_builds_expected_ir():
     A_ptr = torch.randn(128, 128, dtype=torch.float32)
-    builder = make_builder(slice_load, (A_ptr,), {"BLOCK_M": 16, "BLOCK_N": 16})
+    builder = make_builder(slice_load, (A_ptr,), {"BLOCK_M": 16, "BLOCK_N": 16}, num_threads=16)
     nodes = builder.build()
 
     assert [type(n) for n in nodes] == [TileSliceViewOp, TileLoadOp]
@@ -91,7 +91,7 @@ def test_slice_then_load_builds_expected_ir():
 def test_binop_resolves_named_operands():
     A_ptr = torch.randn(128, 128, dtype=torch.float32)
     B_ptr = torch.randn(128, 128, dtype=torch.float32)
-    builder = make_builder(vector_add, (A_ptr, B_ptr), {"BLOCK_M": 16, "BLOCK_N": 16})
+    builder = make_builder(vector_add, (A_ptr, B_ptr), {"BLOCK_M": 16, "BLOCK_N": 16}, num_threads=16)
     nodes = builder.build()
 
     bin_op = nodes[-1]
@@ -105,7 +105,7 @@ def test_binop_resolves_named_operands():
 
 
 def test_for_loop_builds_forop_with_correct_iter_args_and_results():
-    builder = make_builder(accumulate_loop, (0,), {"BLOCK_K": 4})
+    builder = make_builder(accumulate_loop, (0,), {"BLOCK_K": 4}, num_threads=4)
     nodes = builder.build()
 
     assert [type(n) for n in nodes] == [ForOp]
@@ -152,7 +152,7 @@ def test_for_loop_builds_forop_with_correct_iter_args_and_results():
 
 
 def test_for_loop_excludes_purely_local_names_from_loop_carried():
-    builder = make_builder(accumulate_loop_with_local, (0,), {"BLOCK_K": 4})
+    builder = make_builder(accumulate_loop_with_local, (0,), {"BLOCK_K": 4}, num_threads=4)
     nodes = builder.build()
 
     for_op = nodes[0]
@@ -165,7 +165,7 @@ def test_for_loop_excludes_purely_local_names_from_loop_carried():
 
 def test_for_loop_slice_resolves_dynamic_offset_with_static_extent():
     A_ptr = torch.randn(128, 128, dtype=torch.float32)
-    builder = make_builder(dynamic_slice_loop, (A_ptr,), {"BLOCK_K": 16})
+    builder = make_builder(dynamic_slice_loop, (A_ptr,), {"BLOCK_K": 16}, num_threads=16)
     nodes = builder.build()
 
     for_op = nodes[0]
@@ -189,7 +189,7 @@ def test_matmul_blocked_nested_loops_carry_only_acc_through_k():
         "M": 4, "N": 4, "K": 8,
         "BLOCK_SIZE_M": 2, "BLOCK_SIZE_N": 2, "BLOCK_SIZE_K": 4,
     }
-    builder = make_builder(matmul_blocked, (A, B, C), constexpr_values)
+    builder = make_builder(matmul_blocked, (A, B, C), constexpr_values, num_threads=2 * 2)
     nodes = builder.build()
 
     # Triple-nested for (m -> n -> k), each visited exactly once.

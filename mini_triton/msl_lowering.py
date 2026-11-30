@@ -6,7 +6,6 @@ thread); generate_msl wraps that body in the kernel signature and header.
 """
 import math
 
-from mini_triton.compiler import infer_threads_per_threadgroup
 from mini_triton.ir import (
     Value, ProgramIdOp, NumProgramsOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
     ZerosOp, ForOp, UnaryOp, IfOp, ExpandDimsOp, BroadcastOp,
@@ -29,12 +28,14 @@ class KernelAnalysis:
     dot_operand_ids: frozenset
     store_target: Value | None
     loop_carried_names: frozenset[str]
+    tile_size: int | None  # threads the flatten mapping needs, derived from the IR
 
 
 def analyze_kernel(ir_nodes: list) -> KernelAnalysis:
     dot_operand_ids = set()
     loop_carried_names = set()
     store_target = None
+    reduce_sizes = set()
     for node in walk_ops(ir_nodes):
         if isinstance(node, ForOp):
             loop_carried_names.update(a.name.lstrip("%") for a in node.iter_args)
@@ -49,11 +50,22 @@ def analyze_kernel(ir_nodes: list) -> KernelAnalysis:
             # visit_TileLoadOp must know whether its result feeds a DotOp
             # before lowering the load, which a single forward pass can't tell it.
             dot_operand_ids.update((id(node.lhs), id(node.rhs)))
+        elif isinstance(node, ReduceOp):
+            reduce_sizes.add(math.prod(node.source.type.shape))
+    if len(reduce_sizes) > 1:
+        raise NotImplementedError(f"reductions over different sizes: {sorted(reduce_sizes)}")
+    if reduce_sizes:
+        tile_size = reduce_sizes.pop()
+    elif store_target is not None and store_target.type.shape:
+        tile_size = math.prod(store_target.type.shape)
+    else:
+        tile_size = None
     return KernelAnalysis(
         producers=build_producer_map(ir_nodes),
         dot_operand_ids=frozenset(dot_operand_ids),
         store_target=store_target,
         loop_carried_names=frozenset(loop_carried_names),
+        tile_size=tile_size,
     )
 
 
@@ -61,8 +73,14 @@ class FlattenMapping:
     """One output element per thread: thread i owns element (i // cols, i % cols)
     of a 2D tile."""
 
-    def __init__(self, constexpr_values: dict, store_target: Value | None):
-        self.num_threads = infer_threads_per_threadgroup(constexpr_values)
+    def __init__(self, num_threads: int, analysis: KernelAnalysis):
+        if analysis.tile_size is not None and analysis.tile_size != num_threads:
+            raise ValueError(
+                f"{num_threads} threads, but the kernel's tile has {analysis.tile_size} "
+                f"elements; the flatten mapping needs exactly one element per thread"
+            )
+        self.num_threads = num_threads
+        store_target = analysis.store_target
         self._tile_shapes: list[tuple[int, int]] = []
         self.prologue: list[str] = []
         if store_target is not None and len(store_target.type.shape) == 2:
@@ -104,9 +122,9 @@ class FlattenMapping:
 
 
 class MSLLowering:
-    def __init__(self, arg_names: list[str], constexpr_values: dict, ir_nodes: list):
+    def __init__(self, arg_names: list[str], num_threads: int, ir_nodes: list):
         self.analysis = analyze_kernel(ir_nodes)
-        self.mapping = FlattenMapping(constexpr_values, self.analysis.store_target)
+        self.mapping = FlattenMapping(num_threads, self.analysis)
         self.env: dict[str, str] = {f"%{n}": n for n in arg_names}
         self.lines: list[str] = list(self.mapping.prologue)
         self.declared: set[str] = set()
@@ -714,10 +732,10 @@ class MSLLowering:
 def generate_msl(
     ir_nodes: list,
     arg_specs: list[ArgSpec],
-    constexpr_values: dict,
+    num_threads: int,
     kernel_name: str,
 ) -> str:
-    visitor = MSLLowering([spec.name for spec in arg_specs], constexpr_values, ir_nodes)
+    visitor = MSLLowering([spec.name for spec in arg_specs], num_threads, ir_nodes)
     body = visitor.visit(ir_nodes)
 
     args = [f"{spec.msl_decl} {spec.name} [[buffer({spec.index})]]" for spec in arg_specs]

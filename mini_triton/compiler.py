@@ -35,8 +35,9 @@ class IRBuilder(ast.NodeVisitor):
         ast.Eq: "==",
     }
 
-    def __init__(self, func, initial_symbol_table: dict[str, Value]):
+    def __init__(self, func, initial_symbol_table: dict[str, Value], num_threads: int):
         self.func = func
+        self.num_threads = num_threads
         self.symbol_table = dict(initial_symbol_table)
         self.ir_nodes = []
         self._ssa_counter = 0
@@ -385,11 +386,7 @@ class IRBuilder(ast.NodeVisitor):
         per-thread value that means the i-th element -- it needs a real,
         loop-materialized local array instead, same as any other
         tile_kind="array" value in this IR."""
-        constexpr_values = {
-            name: v.constant_val for name, v in self.symbol_table.items() if v.is_constexpr
-        }
-        num_threads = infer_threads_per_threadgroup(constexpr_values)
-        tile_kind = "scalar" if (end - start) == num_threads else "array"
+        tile_kind = "scalar" if (end - start) == self.num_threads else "array"
         result_val = Value(
             name=self.new_ssa_name("%range"),
             type=TileType(dtype="int32", shape=(end - start,), tile_kind=tile_kind),
@@ -1270,37 +1267,63 @@ def generate_msl(
 
 def infer_threads_per_threadgroup(constexpr_values: dict[str, int | str | bool]) -> int:
     """How many threads a kernel's threadgroup actually needs, inferred from
-    its constexpr naming convention. Shared by generate_objc_harness (sets
-    the real dispatched thread count) and any lowering that needs the same
-    number for a cross-thread reduction (e.g. num_simd_groups) -- one place
-    to recognize a convention, instead of two copies silently guessing
-    differently. Raises rather than defaulting to a guess for an
+    its constexpr naming convention. Called via resolve_num_threads, whose
+    result the IR builder, lowering and dispatch harness all share, so they
+    can't disagree. Raises rather than defaulting to a guess for an
     unrecognized kernel: a wrong dispatched thread count is wasted work at
     best and a correctness bug at worst, so an unrecognized naming
     convention needs to be taught here explicitly, not silently assumed."""
+    matches = {}
     if "BLOCK_SIZE" in constexpr_values:
-        return constexpr_values["BLOCK_SIZE"]
+        matches["BLOCK_SIZE"] = constexpr_values["BLOCK_SIZE"]
     if "BLOCK_SIZE_M" in constexpr_values and "BLOCK_SIZE_N" in constexpr_values:
         # Blocked-tile kernels (M4 flatten): one thread per output element
         # within the tile, not a single flat BLOCK_SIZE.
-        return constexpr_values["BLOCK_SIZE_M"] * constexpr_values["BLOCK_SIZE_N"]
+        matches["BLOCK_SIZE_M * BLOCK_SIZE_N"] = constexpr_values["BLOCK_SIZE_M"] * constexpr_values["BLOCK_SIZE_N"]
     if "BLOCK_N" in constexpr_values:
-        return constexpr_values["BLOCK_N"]
+        matches["BLOCK_N"] = constexpr_values["BLOCK_N"]
+    if len(matches) > 1:
+        # Any one of these could be an unrelated constexpr that happens to
+        # share a conventional name; picking by priority would be a silent guess.
+        raise NotImplementedError(
+            f"infer_threads_per_threadgroup found more than one block-size convention "
+            f"({', '.join(matches)}) -- ambiguous thread count."
+        )
+    if matches:
+        return next(iter(matches.values()))
     raise NotImplementedError(
         f"infer_threads_per_threadgroup doesn't recognize a block-size constexpr "
         f"in {sorted(constexpr_values)} -- teach it this kernel's naming convention."
     )
 
 
+def resolve_num_threads(constexpr_values: dict, num_warps: int | None) -> int:
+    """num_warps * 32 if given, otherwise inferred from constexpr names. When
+    both are available they must agree."""
+    if num_warps is None:
+        return infer_threads_per_threadgroup(constexpr_values)
+    requested = num_warps * 32
+    try:
+        inferred = infer_threads_per_threadgroup(constexpr_values)
+    except NotImplementedError:
+        # Unrecognized or ambiguous names: the override decides.
+        return requested
+    if requested != inferred:
+        raise ValueError(
+            f"num_warps={num_warps} gives {requested} threads, but this kernel's "
+            f"block sizes need {inferred} under the one-element-per-thread mapping"
+        )
+    return requested
+
+
 def generate_objc_harness(
     msl_code: str,
     arg_specs: list[ArgSpec],
-    constexpr_values: dict[str, int | str | bool],
+    num_threads: int,
     kernel_name: str = "vector_add_kernel",
 ) -> str:
     cpp_signature_args = []
     binding_statements = []
-    block_size = infer_threads_per_threadgroup(constexpr_values)
 
     for spec in arg_specs:
         if spec.kind == "pointer":
@@ -1387,7 +1410,7 @@ void launch({", ".join(cpp_signature_args)}) {{
 {"\n".join(binding_statements)}
 
         [encoder dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
-                threadsPerThreadgroup:MTLSizeMake({block_size}, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake({num_threads}, 1, 1)];
         [encoder endEncoding];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
