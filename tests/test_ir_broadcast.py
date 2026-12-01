@@ -81,9 +81,11 @@ def test_scalar_into_array_broadcast_1d():
         num_threads=BLOCK_SIZE_M * BLOCK_SIZE_N,
         ir_nodes=builder.ir_nodes,
     )
-    lowering.visit(builder.ir_nodes)
     # Deferred: nothing consumes offs_m here, so no MSL is emitted for it.
-    assert lowering.lines == []
+    # Checked on the rendered body rather than lowering.lines, which also
+    # holds the (unrendered) placeholder each deferral reserves for its
+    # fallback array -- see DEFER_SLOT_PREFIX in msl_lowering.py.
+    assert lowering.visit(builder.ir_nodes) == ""
     assert lowering.element_at(offs_m, (BLOCK_SIZE_M,), ["i"]) == "(m_start + (i + 0))"
 
     # Forcing the array fallback must still declare/subscript consistently.
@@ -132,8 +134,7 @@ def test_2d_mask_broadcast():
         num_threads=BLOCK_SIZE_M * BLOCK_SIZE_N,
         ir_nodes=builder.ir_nodes,
     )
-    lowering.visit(builder.ir_nodes)
-    assert lowering.lines == []
+    assert lowering.visit(builder.ir_nodes) == ""
     assert lowering.element_at(mask_a, (BLOCK_SIZE_M, BLOCK_SIZE_K), ["r", "c"]) == (
         "(((m_start + (r + 0)) < 100) & ((k + (c + 0)) < 50))"
     )
