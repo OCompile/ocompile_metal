@@ -81,8 +81,36 @@ def get_kernel_param_types(fn_def: ast.FunctionDef) -> tuple[list[str], list[str
     return runtime_arg_names, constexpr_arg_names
 
 
+def _check_host_tensor(name: str, val: torch.Tensor) -> None:
+    """Rejects a tensor whose storage isn't host memory.
+
+    generate_objc_harness binds every pointer argument by handing
+    `tensor.data_ptr()` to newBufferWithBytesNoCopy -- it borrows the
+    tensor's own allocation rather than allocating a device buffer and
+    copying into it. That call adopts a CPU virtual address; an MPS tensor's
+    data_ptr() isn't one, and Objective-C dereferenced it and took the
+    process down with SIGSEGV, no Python traceback (GitHub issue #58).
+    Nothing downstream looks at `.device`, so this is the last point that can
+    say anything useful.
+
+    Deliberately not silently copying to CPU: that's an H2D/D2H round trip
+    per launch hidden inside every benchmark number, and since output tensors
+    are written in place through the borrowed allocation, it would need
+    copying back as well to preserve what callers already rely on. The caller
+    can write `.cpu()` and see the cost.
+    """
+    if val.device.type != "cpu":
+        raise ValueError(
+            f"argument '{name}' is on device '{val.device}'; ocompile_metal kernels "
+            f"read and write the tensor's own host memory directly (the generated "
+            f"harness wraps data_ptr() with newBufferWithBytesNoCopy), so tensor "
+            f"arguments must be CPU tensors. Pass '{name}.cpu()' -- results are "
+            f"written back into the CPU tensor in place."
+        )
+
+
 def build_signature(
-    runtime_arg_names: list[str], 
+    runtime_arg_names: list[str],
     runtime_values: tuple
 ) -> list[ArgSpec]:
     """
@@ -100,6 +128,7 @@ def build_signature(
             val = val.item()
 
         if isinstance(val, torch.Tensor):
+            _check_host_tensor(name, val)
             kind = "pointer"
             dtype = val.dtype
         elif isinstance(val, bool):
