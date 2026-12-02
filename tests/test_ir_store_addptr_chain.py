@@ -17,9 +17,9 @@ machinery already verified for the load side.
 """
 import re
 
-from mini_triton.compiler import IRBuilder
-from mini_triton.ir import Value, TileType
-from mini_triton.msl_lowering import MSLLowering
+from ocompile_metal.compiler import IRBuilder
+from ocompile_metal.ir import Value, TileType
+from ocompile_metal.msl_lowering import MSLLowering
 
 
 def const(name: str, val) -> Value:

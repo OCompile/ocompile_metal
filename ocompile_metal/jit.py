@@ -1,7 +1,7 @@
-# mini_triton/jit.py
+# ocompile_metal/jit.py
 """
 IR-backed @jit: build_tile_signature -> IRBuilder -> mark_writable_pointers
--> MSLLowering (mini_triton/msl_lowering.py), instead of jit_old.py's
+-> MSLLowering (ocompile_metal/msl_lowering.py), instead of jit_old.py's
 direct AST -> MSLVisitor path. Same MiniJITFunction/jit public interface,
 so existing @jit-decorated kernels don't need to change.
 """
@@ -10,9 +10,9 @@ import inspect
 import hashlib
 import torch
 from typing import Optional, TypeVar, Callable, Generic
-from mini_triton.compiler import IRBuilder, compile_kernel, generate_objc_harness, resolve_num_threads
-from mini_triton.msl_lowering import generate_msl
-from mini_triton.signature import get_kernel_param_types, build_signature, build_tile_signature, mark_writable_pointers
+from ocompile_metal.compiler import IRBuilder, compile_kernel, generate_objc_harness, resolve_num_threads
+from ocompile_metal.msl_lowering import generate_msl
+from ocompile_metal.signature import get_kernel_param_types, build_signature, build_tile_signature, mark_writable_pointers
 
 T = TypeVar("T")
 
@@ -113,7 +113,7 @@ class MiniJITFunction(Generic[T]):
 
 def jit(fn: Optional[T] = None) -> MiniJITFunction[T] | Callable[[T], MiniJITFunction[T]]:
     """
-    Decorator for JIT-compiling a function using the Mini-Triton compiler.
+    Decorator for JIT-compiling a function using the ocompile_metal compiler.
     """
     def decorator(func: T) -> MiniJITFunction[T]:
         assert callable(func)

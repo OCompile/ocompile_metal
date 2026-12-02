@@ -1,17 +1,17 @@
 import ast
 import hashlib
 import inspect
-import mini_triton.language as _language_module
-from mini_triton.signature import ArgSpec
+import ocompile_metal.language as _language_module
+from ocompile_metal.signature import ArgSpec
 from torch.utils.cpp_extension import load_inline
-from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
-from mini_triton.ir import (
+from ocompile_metal.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
+from ocompile_metal.ir import (
     TileType, Value, IRNode,
     MakeRangeOp, AddPtrOp, ProgramIdOp, NumProgramsOp, TileSliceViewOp, TileLoadOp, TileBinOp, TileStoreOp,
     ReduceOp, UnaryOp, DotOp, ForOp, IfOp, ZerosOp, ExpandDimsOp, BroadcastOp
 )
 
-from mini_triton.ir import unify_shapes
+from ocompile_metal.ir import unify_shapes
 
 class IRBuilder(ast.NodeVisitor):
     BINOP_MAP = {

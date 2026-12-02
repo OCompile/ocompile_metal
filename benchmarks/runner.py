@@ -1,7 +1,7 @@
 # benchmarks/runner.py
 """
 Runs each BenchCase in benchmarks/cases.py: warms up and times the compiled
-mini_triton kernel and its torch-MPS reference with matched methodology,
+ocompile_metal kernel and its torch-MPS reference with matched methodology,
 derives GB/s and TFLOPS from known bytes_moved/flops, and separately times
 the one-time compilation pipeline (frontend/codegen/ext-compile/pipeline-
 compile) as a diagnostic that's never blended into the execution comparison.
@@ -15,9 +15,9 @@ from typing import Callable
 import torch
 
 from benchmarks.cases import BENCH_CASES, BenchCase
-from mini_triton.compiler import IRBuilder, generate_objc_harness, compile_kernel, resolve_num_threads
-from mini_triton.msl_lowering import generate_msl
-from mini_triton.signature import build_signature, build_tile_signature, mark_writable_pointers
+from ocompile_metal.compiler import IRBuilder, generate_objc_harness, compile_kernel, resolve_num_threads
+from ocompile_metal.msl_lowering import generate_msl
+from ocompile_metal.signature import build_signature, build_tile_signature, mark_writable_pointers
 
 N_ITERS = 50
 N_WARMUP = 5

@@ -8,7 +8,7 @@ this addressing path), so this is the only way to exercise it today.
 Covers: a_ptrs = A_ptr + offs_m[:,None]*stride_am + offs_k[None,:]*stride_ak,
 followed by tl.load(a_ptrs) -- the pointer-arithmetic idiom from the
 Triton-tutorial-style matmul kernel this is building toward, as opposed to
-mini_triton's own slice-based sugar (A_ptr[m:m+BM, k:k+BK]).
+ocompile_metal's own slice-based sugar (A_ptr[m:m+BM, k:k+BK]).
 
 The regression this guards against: make_add_ptr's first fix attempt
 unconditionally unified a pointer operand's own `shape` with its offsets'
@@ -22,9 +22,9 @@ halves of that behavior.
 """
 import re
 
-from mini_triton.compiler import IRBuilder
-from mini_triton.ir import Value, TileType
-from mini_triton.msl_lowering import MSLLowering
+from ocompile_metal.compiler import IRBuilder
+from ocompile_metal.ir import Value, TileType
+from ocompile_metal.msl_lowering import MSLLowering
 
 
 def const(name: str, val: int) -> Value:

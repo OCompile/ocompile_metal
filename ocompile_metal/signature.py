@@ -1,8 +1,8 @@
-# mini_triton/signature.py
+# ocompile_metal/signature.py
 import ast
 from dataclasses import dataclass
 import torch
-from mini_triton.ir import TileType, Value, IRNode, TileStoreOp, walk_ops, build_producer_map, trace_to_root
+from ocompile_metal.ir import TileType, Value, IRNode, TileStoreOp, walk_ops, build_producer_map, trace_to_root
 
 DTYPE_MAP = {
     torch.float32: "float",

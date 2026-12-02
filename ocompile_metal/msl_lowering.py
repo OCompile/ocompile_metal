@@ -1,4 +1,4 @@
-# mini_triton/msl_lowering.py
+# ocompile_metal/msl_lowering.py
 """
 IR -> MSL lowering. MSLLowering visits the IR built by compiler.IRBuilder and
 emits a Metal kernel body under the flatten mapping (one output element per
@@ -6,13 +6,13 @@ thread); generate_msl wraps that body in the kernel signature and header.
 """
 import math
 
-from mini_triton.ir import (
+from ocompile_metal.ir import (
     Value, ProgramIdOp, NumProgramsOp, MakeRangeOp, AddPtrOp, DotOp, TileBinOp, TileLoadOp, TileStoreOp, TileSliceViewOp, ReduceOp,
     ZerosOp, ForOp, UnaryOp, IfOp, ExpandDimsOp, BroadcastOp,
 )
-from mini_triton.ir import walk_ops, build_producer_map
-from mini_triton.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
-from mini_triton.signature import ArgSpec
+from ocompile_metal.ir import walk_ops, build_producer_map
+from ocompile_metal.runtime_msl import MSL_BASE_HEADER, MSL_REDUCTION_HEADER
+from ocompile_metal.signature import ArgSpec
 
 from contextlib import contextmanager
 from dataclasses import dataclass

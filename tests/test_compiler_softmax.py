@@ -1,6 +1,6 @@
 import torch
-import mini_triton.language as tl
-from mini_triton.jit import jit
+import ocompile_metal.language as tl
+from ocompile_metal.jit import jit
 
 @jit
 def softmax_kernel(output_ptr, input_ptr, input_row_stride, output_row_stride, n_rows, n_cols, BLOCK_SIZE: tl.constexpr,

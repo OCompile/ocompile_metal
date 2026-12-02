@@ -1,7 +1,7 @@
 """
-mini_triton/ir.py
+ocompile_metal/ir.py
 
-Defines the core typed SSA IR dataclasses for mini_triton.
+Defines the core typed SSA IR dataclasses for ocompile_metal.
 Inspired by MLIR concepts (Values, Types, Operations).
 """
 

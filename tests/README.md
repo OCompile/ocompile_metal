@@ -1,6 +1,6 @@
 # tests/
 
-This folder has become a de facto regression suite for `mini_triton`'s compiler
+This folder has become a de facto regression suite for `ocompile_metal`'s compiler
 pipeline (`jit.py` → `signature.py` → `compiler.py`), not just a place to try
 out new kernels. Each `test_compiler_*.py` file exercises one working kernel
 end-to-end on real Metal hardware (`torch.allclose` against a PyTorch
