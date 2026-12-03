@@ -20,6 +20,30 @@ from dataclasses import dataclass
 
 AXIS_SUFFIX = {0: "x", 1: "y", 2: "z"}
 
+# What a reduction over each tile dtype accumulates in, which is the dtype of
+# the threadgroup buffer it accumulates through (mt_block_reduce deduces its
+# Acc from that buffer). float16 accumulates in float32 and casts back on
+# output -- accumulating a whole block of halves in half loses precision the
+# caller never asked to lose, the same reasoning Triton applies. Everything
+# else accumulates in its own type, which is what makes an int32 reduction
+# exact rather than rounding through float32 (GitHub issue #60).
+#
+# Membership is also the support check: Metal's __is_valid_simdgroup_type
+# rejects long and bool, so simd_sum/simd_max genuinely have no overload for
+# them -- any dtype absent here raises in visit_ReduceOp.
+REDUCE_ACC_DTYPE = {
+    "float32": "float",
+    "float16": "float",
+    "int32": "int",
+}
+
+
+def shared_sums_name(acc_dtype: str) -> str:
+    """The threadgroup reduction buffer for one accumulator type. Named per
+    type because a kernel may reduce two dtypes and each needs its own
+    buffer -- threadgroup memory is declared once, outside any loop."""
+    return f"shared_sums_{acc_dtype}"
+
 
 @dataclass(frozen=True)
 class KernelAnalysis:
@@ -129,6 +153,7 @@ class MSLLowering:
         self.lines: list[str] = list(self.mapping.prologue)
         self.declared: set[str] = set()
         self.reduce_result_ids: set = set()
+        self.reduce_acc_dtypes: set[str] = set()
         self.shared_tile_decls: list[str] = []
         self.deferred: dict = {}
 
@@ -595,14 +620,35 @@ class MSLLowering:
         dst = self.define(op.result)
         val = self.lookup(op.source)
 
+        dtype = op.result.type.dtype
+        if dtype not in REDUCE_ACC_DTYPE:
+            # Metal's __is_valid_simdgroup_type rejects long and bool, so
+            # simd_sum/simd_max have no overload for them -- emitting the call
+            # anyway would surface as an unreadable template error from the
+            # Metal compiler. Reducing through float (what this did for every
+            # dtype before) is not an option: it silently returned the wrong
+            # integer past 2^24 (issue #60).
+            raise NotImplementedError(
+                f"tl.{op.kind} over a {dtype} tile isn't supported: Metal's simdgroup "
+                f"reduction intrinsics only accept {', '.join(sorted(REDUCE_ACC_DTYPE))}. "
+                f"Cast the tile before reducing."
+            )
+        msl_dtype = op.result.type.msl_dtype
+        acc_dtype = REDUCE_ACC_DTYPE[dtype]
+
         self.reduce_result_ids.add(id(op.result))
+        # Which threadgroup buffer this reduction accumulates through, and so
+        # (by template deduction on mt_block_reduce's Acc) what it accumulates
+        # in. generate_msl declares one per accumulator type actually used.
+        self.reduce_acc_dtypes.add(acc_dtype)
+        shared = shared_sums_name(acc_dtype)
         fn = {"sum": "mt_block_sum", "max": "mt_block_max"}[op.kind]
         block_size = self.mapping.num_threads
         num_simd_groups = (block_size + 31) // 32
 
         self.assign(
-            dst, "float",
-            f"{fn}({val}, thread_index_in_threadgroup, simd_lane, simd_group, shared_sums, {num_simd_groups})",
+            dst, msl_dtype,
+            f"{fn}({val}, thread_index_in_threadgroup, simd_lane, simd_group, {shared}, {num_simd_groups})",
         )
 
     def visit_ZerosOp(self, op: ZerosOp):
@@ -748,7 +794,14 @@ def generate_msl(
     sig = ",\n        ".join(args)
 
     header = MSL_REDUCTION_HEADER if visitor.reduce_result_ids else MSL_BASE_HEADER
-    shared_decl = "    threadgroup float shared_sums[32];\n" if visitor.reduce_result_ids else ""
+    # One buffer per accumulator type the kernel's reductions actually use --
+    # each one's type is what mt_block_reduce deduces its Acc from. 32 entries
+    # covers the largest threadgroup the hardware allows (1024 threads / 32
+    # lanes per simdgroup).
+    shared_decl = "".join(
+        f"    threadgroup {acc} {shared_sums_name(acc)}[32];\n"
+        for acc in sorted(visitor.reduce_acc_dtypes)
+    )
     shared_decl += "".join(f"    {decl}\n" for decl in visitor.shared_tile_decls)
 
     return f"""{header}
