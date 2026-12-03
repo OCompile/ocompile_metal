@@ -1,16 +1,16 @@
 import torch
-import ocompile_metal.language as tl
+import ocompile_metal.language as ocml
 from ocompile_metal.jit import jit
 
 @jit
-def scale_kernel(x_ptr, out_ptr, scale, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(axis=0)
+def scale_kernel(x_ptr, out_ptr, scale, n_elements, BLOCK_SIZE: ocml.constexpr):
+    pid = ocml.program_id(axis=0)
     block_start = pid*BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    offsets = block_start + ocml.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask)
+    x = ocml.load(x_ptr + offsets, mask=mask)
     output = x * scale
-    tl.store(out_ptr + offsets, output, mask=mask)
+    ocml.store(out_ptr + offsets, output, mask=mask)
 
 def test_scale_kernel():
     print('test starting')
