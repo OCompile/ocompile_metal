@@ -1,5 +1,5 @@
 import torch
-import ocompile_metal.language as ocm
+import ocompile_metal.language as ocml
 from ocompile_metal.jit import jit
 
 
@@ -8,13 +8,13 @@ def vector_sum_kernel(
     x_ptr,           # Pointer to input vector X
     out_ptr,         # Pointer to output scalar (1x1 tensor)
     N,               # Size of vector X
-    BLOCK_N: ocm.constexpr,
+    BLOCK_N: ocml.constexpr,
 ):
     # Allocate a persistent accumulator register initialized to 0.0
-    acc = ocm.zeros((BLOCK_N,), dtype=ocm.float32)
+    acc = ocml.zeros((BLOCK_N,), dtype=ocml.float32)
 
     # Range of offsets for the loop tile
-    offs_n = ocm.arange(0, BLOCK_N)
+    offs_n = ocml.arange(0, BLOCK_N)
 
     # Accumulate across loop iterations over time -- plain per-thread scalar
     # add here, no cross-thread reduction yet. Each thread privately sums its
@@ -24,16 +24,16 @@ def vector_sum_kernel(
         mask = cols < N
 
         # Load slice of X into short-lived registers
-        x_vals = ocm.load(x_ptr + cols, mask=mask, other=0.0)
+        x_vals = ocml.load(x_ptr + cols, mask=mask, other=0.0)
 
         acc += x_vals
 
     # Reduce ONCE across the whole threadgroup after the loop, combining every
     # thread's private partial sum into the final total.
-    total = ocm.sum(acc, axis=0)
+    total = ocml.sum(acc, axis=0)
 
     # Store the single aggregated result back to memory
-    ocm.store(out_ptr, total)
+    ocml.store(out_ptr, total)
 
 
 def test_vector_sum():

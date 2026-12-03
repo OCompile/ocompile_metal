@@ -3,8 +3,14 @@
 Kernel-source vocabulary for ocompile_metal. Never actually executed --
 the compiler only walks the AST of functions that reference these names,
 it doesn't call them. They exist purely so `import ocompile_metal.language
-as ocm` and annotations like `BLOCK_SIZE: ocm.constexpr` succeed at Python
+as ocml` and annotations like `BLOCK_SIZE: ocml.constexpr` succeed at Python
 parse time.
+
+Named `ocml`, not `ocm`, even though nothing today imports the bare
+`ocompile_metal` package -- the same split Triton itself keeps (`triton` for
+the package, `tl` for just `triton.language`), so a future top-level
+`import ocompile_metal as ocm` can coexist in the same file instead of
+silently shadowing this import.
 
 The call shapes below (arange, load/store with mask=, sum/max, zeros, dot)
 were ported from Triton's own `tl.*` while building this project's lowering
