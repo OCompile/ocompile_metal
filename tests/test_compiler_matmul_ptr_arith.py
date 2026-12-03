@@ -1,44 +1,44 @@
 import torch
-import ocompile_metal.language as tl
+import ocompile_metal.language as ocm
 from ocompile_metal.jit import jit
 
 
 @jit
 def matmul_ptr_arith(
     A_ptr, B_ptr, C_ptr,
-    M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-    stride_am: tl.constexpr, stride_ak: tl.constexpr,
-    stride_bk: tl.constexpr, stride_bn: tl.constexpr,
-    stride_cm: tl.constexpr, stride_cn: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
+    M: ocm.constexpr, N: ocm.constexpr, K: ocm.constexpr,
+    stride_am: ocm.constexpr, stride_ak: ocm.constexpr,
+    stride_bk: ocm.constexpr, stride_bn: ocm.constexpr,
+    stride_cm: ocm.constexpr, stride_cn: ocm.constexpr,
+    BLOCK_SIZE_M: ocm.constexpr, BLOCK_SIZE_N: ocm.constexpr, BLOCK_SIZE_K: ocm.constexpr,
 ):
     # Triton-tutorial-style pointer arithmetic + explicit masks, as opposed
     # to matmul_blocked's slice-based sugar (A_ptr[m:m+BM, k:k+BK]) -- the
     # end-to-end real-kernel test for the whole ExpandDimsOp/BroadcastOp/
     # AddPtrOp-chain/masked-load-and-store pipeline built across several
     # prior commits, previously only exercised by IR-level unit tests.
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    pid_m = ocm.program_id(0)
+    pid_n = ocm.program_id(1)
     m_start = pid_m * BLOCK_SIZE_M
     n_start = pid_n * BLOCK_SIZE_N
 
-    offs_m = m_start + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = n_start + tl.arange(0, BLOCK_SIZE_N)
+    offs_m = m_start + ocm.arange(0, BLOCK_SIZE_M)
+    offs_n = n_start + ocm.arange(0, BLOCK_SIZE_N)
 
-    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    acc = ocm.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=ocm.float32)
     for k in range(0, K, BLOCK_SIZE_K):
-        offs_k = k + tl.arange(0, BLOCK_SIZE_K)
+        offs_k = k + ocm.arange(0, BLOCK_SIZE_K)
         a_ptrs = A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
         b_ptrs = B_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
         mask_a = (offs_m[:, None] < M) & (offs_k[None, :] < K)
         mask_b = (offs_k[:, None] < K) & (offs_n[None, :] < N)
-        a_tile = tl.load(a_ptrs, mask=mask_a, other=0.0)
-        b_tile = tl.load(b_ptrs, mask=mask_b, other=0.0)
-        acc = acc + tl.dot(a_tile, b_tile)
+        a_tile = ocm.load(a_ptrs, mask=mask_a, other=0.0)
+        b_tile = ocm.load(b_ptrs, mask=mask_b, other=0.0)
+        acc = acc + ocm.dot(a_tile, b_tile)
 
     c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
     mask_c = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-    tl.store(c_ptrs, acc, mask=mask_c)
+    ocm.store(c_ptrs, acc, mask=mask_c)
 
 
 def test_matmul_ptr_arith():

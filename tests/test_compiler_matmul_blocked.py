@@ -1,33 +1,33 @@
 import torch
-import ocompile_metal.language as tl
+import ocompile_metal.language as ocm
 from ocompile_metal.jit import jit
 
 
 @jit
 def matmul_blocked(
     A_ptr, B_ptr, C_ptr,
-    M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
+    M: ocm.constexpr, N: ocm.constexpr, K: ocm.constexpr,
+    BLOCK_SIZE_M: ocm.constexpr, BLOCK_SIZE_N: ocm.constexpr, BLOCK_SIZE_K: ocm.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    pid_m = ocm.program_id(0)
+    pid_n = ocm.program_id(1)
 
     m_start = pid_m * BLOCK_SIZE_M
     n_start = pid_n * BLOCK_SIZE_N
 
-    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    acc = ocm.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=ocm.float32)
     for k in range(0, K, BLOCK_SIZE_K):
         # No mask=/other= here -- visit_TileLoadOp bounds-checks a sliced
         # load automatically against the base tensor's real shape (see
         # msl_lowering.py), using the slice's own offsets instead of a
         # hand-built boolean mask.
         a_slice = A_ptr[m_start:m_start + BLOCK_SIZE_M, k:k + BLOCK_SIZE_K]
-        a_tile = tl.load(a_slice)
+        a_tile = ocm.load(a_slice)
         b_slice = B_ptr[k:k + BLOCK_SIZE_K, n_start:n_start + BLOCK_SIZE_N]
-        b_tile = tl.load(b_slice)
-        acc = acc + tl.dot(a_tile, b_tile)
+        b_tile = ocm.load(b_slice)
+        acc = acc + ocm.dot(a_tile, b_tile)
     c_slice = C_ptr[m_start:m_start + BLOCK_SIZE_M, n_start:n_start + BLOCK_SIZE_N]
-    tl.store(c_slice, acc)
+    ocm.store(c_slice, acc)
 
 
 def test_matmul_blocked():

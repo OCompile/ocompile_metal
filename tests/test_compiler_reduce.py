@@ -1,15 +1,15 @@
 import torch
-import ocompile_metal.language as tl
+import ocompile_metal.language as ocm
 from ocompile_metal.jit import jit
 
 @jit
-def reduce_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+def reduce_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: ocm.constexpr):
+    pid = ocm.program_id(0)
+    offsets = pid * BLOCK_SIZE + ocm.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask)
-    s = tl.sum(x)
-    tl.store(out_ptr + pid, s)
+    x = ocm.load(x_ptr + offsets, mask=mask)
+    s = ocm.sum(x)
+    ocm.store(out_ptr + pid, s)
 
 
 def test_reduce_kernel():
