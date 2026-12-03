@@ -1,17 +1,17 @@
 import torch
-import ocompile_metal.language as tl
+import ocompile_metal.language as ocml
 from ocompile_metal.jit import jit
 
 @jit
-def vector_add(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(axis=0)
+def vector_add(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: ocml.constexpr):
+    pid = ocml.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    offsets = block_start + ocml.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.load(y_ptr + offsets, mask=mask)
+    x = ocml.load(x_ptr + offsets, mask=mask)
+    y = ocml.load(y_ptr + offsets, mask=mask)
     output = x + y
-    tl.store(out_ptr + offsets, output, mask=mask)
+    ocml.store(out_ptr + offsets, output, mask=mask)
 
 
 def test_vector_add():

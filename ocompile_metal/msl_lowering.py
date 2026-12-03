@@ -20,6 +20,51 @@ from dataclasses import dataclass
 
 AXIS_SUFFIX = {0: "x", 1: "y", 2: "z"}
 
+# What a reduction over each tile dtype accumulates in, which is the dtype of
+# the threadgroup buffer it accumulates through (mt_block_reduce deduces its
+# Acc from that buffer). float16 accumulates in float32 and casts back on
+# output -- accumulating a whole block of halves in half loses precision the
+# caller never asked to lose, the same reasoning Triton applies. Everything
+# else accumulates in its own type, which is what makes an int32 reduction
+# exact rather than rounding through float32 (GitHub issue #60).
+#
+# Membership is also the support check: Metal's __is_valid_simdgroup_type
+# rejects long and bool, so simd_sum/simd_max genuinely have no overload for
+# them -- any dtype absent here raises in visit_ReduceOp.
+REDUCE_ACC_DTYPE = {
+    "float32": "float",
+    "float16": "float",
+    "int32": "int",
+}
+
+
+def shared_sums_name(acc_dtype: str) -> str:
+    """The threadgroup reduction buffer for one accumulator type. Named per
+    type because a kernel may reduce two dtypes and each needs its own
+    buffer -- threadgroup memory is declared once, outside any loop."""
+    return f"shared_sums_{acc_dtype}"
+
+
+# Placeholder line reserved in a scope's line list the moment a value is
+# deferred, so _materialize can write the fallback array back at THAT point
+# instead of wherever the first consumer happens to sit -- which may be a
+# deeper scope (a loop body), leaving the array declared inside braces a
+# later use sits outside of. Located by value, not by a stored index, since
+# other materializations may splice into the same list in between. Any slot
+# still unfilled when the body is rendered is dropped (see MSLLowering.visit).
+DEFER_SLOT_PREFIX = "// deferred-slot:"
+
+
+@dataclass
+class DeferredValue:
+    """An index -> expression recipe for a value whose array was never
+    materialized, plus where it was deferred: the scope's line list, the
+    placeholder line reserved in it, and that scope's `declared` set."""
+    element: object      # callable: list[str] (index names) -> str (expression)
+    lines: list
+    slot: str
+    declared: set
+
 
 @dataclass(frozen=True)
 class KernelAnalysis:
@@ -129,17 +174,26 @@ class MSLLowering:
         self.lines: list[str] = list(self.mapping.prologue)
         self.declared: set[str] = set()
         self.reduce_result_ids: set = set()
+        self.reduce_acc_dtypes: set[str] = set()
         self.shared_tile_decls: list[str] = []
-        self.deferred: dict = {}
+        self.deferred: dict[str, DeferredValue] = {}
+        self._defer_slots = 0
+        # Every line list currently open, outermost first. A deferred value
+        # can only be materialized back into a scope still on this stack --
+        # once a nested block exits, its list is detached (its contents were
+        # copied into the parent), so splicing into it would write nowhere.
+        self._open_scopes: list[list] = [self.lines]
 
     @contextmanager
     def _nested_block(self):
         outer_lines, outer_declared = self.lines, self.declared      # <- runs on entry
         self.lines, self.declared = [], set(self.declared)           # <- runs on entry
+        self._open_scopes.append(self.lines)                         # <- runs on entry
         try:
             yield                                                      # <- pauses here; "with" body runs
         finally:
             inner_lines = self.lines                                  # <- runs on exit
+            self._open_scopes.pop()                                   # <- runs on exit
             self.lines, self.declared = outer_lines, outer_declared    # <- runs on exit
             self.lines.extend(f"    {line}" for line in inner_lines)   # <- runs on exit
 
@@ -176,7 +230,7 @@ class MSLLowering:
     def _msl_name(self, v: Value) -> str:
         return self.env.get(v.name, v.name.lstrip("%"))
 
-    def element_at(self, value: Value, target_shape: tuple, 
+    def element_at(self, value: Value, target_shape: tuple,
         loop_vars: list[str]) -> str:
         """Expression for one element of `value` read as if broadcast up to
         target_shape, at loop_vars (one name per target axis)."""
@@ -184,9 +238,25 @@ class MSLLowering:
             return self.lookup(value)
         indices = self._broadcast_indices(value, target_shape, loop_vars)
         if value.name in self.deferred:
-            return self.deferred[value.name](indices)
+            return self.deferred[value.name].element(indices)
         return self.lookup(value) + "".join(f"[{i}]" for i in indices)
-    
+
+    def _defer(self, v: Value, element) -> None:
+        """Records an index -> expression recipe for v instead of emitting its
+        array, reserving a placeholder line here so a later _materialize --
+        which may run from a deeper scope -- writes the fallback array back at
+        this point. Every operand the recipe reads is already declared above
+        this line (ops are visited in program order, and _can_defer refuses
+        anything loop-carried), so the defer site is always a legal place for
+        the declaration; the first consumer's position is not."""
+        slot = f"{DEFER_SLOT_PREFIX}{self._defer_slots}"
+        self._defer_slots += 1
+        self.lines.append(slot)
+        self.deferred[v.name] = DeferredValue(
+            element=element, lines=self.lines, slot=slot, declared=self.declared,
+        )
+
+
     def _can_defer(self, *operands: Value) -> bool:
         for v in operands:
             if v.is_constexpr or v.name in self.deferred:
@@ -207,9 +277,41 @@ class MSLLowering:
         self.lines.append(f"{loops} {name}{subs} = {element(loop_vars)};")
 
     def _materialize(self, v: Value) -> None:
-        element = self.deferred.pop(v.name)
-        self._emit_array(self._msl_name(v), v, element)
-    
+        """Fallback for a consumer that needs a deferred value as a real
+        array. The array is emitted into a scratch buffer and then spliced
+        over the placeholder line reserved at the defer site, NOT appended
+        here: this can run from inside a loop body (visit_DotOp,
+        visit_UnaryOp and visit_ReduceOp all lookup() their operands
+        directly), and a declaration left in that body is out of scope for
+        any use after the loop -- GitHub issue #48."""
+        record = self.deferred.pop(v.name)
+        name = self._msl_name(v)
+        if not any(scope is record.lines for scope in self._open_scopes):
+            # The defer site's scope has already closed, so its list is
+            # detached from the body being built and there's nowhere legal to
+            # put the declaration: the value was deferred inside a block and
+            # is only now, outside it, being read as a whole array.
+            raise NotImplementedError(
+                f"{name} was deferred inside a block that has since closed, and is "
+                f"first used as a materialized array outside it -- there's no scope "
+                f"its declaration could live in. Use it only within that block, or "
+                f"build it outside the block instead."
+            )
+        # The emitted lines belong to the defer site's scope, so they're
+        # written against that scope's `declared` set, not this one's.
+        outer_lines, outer_declared = self.lines, self.declared
+        self.lines, self.declared = [], record.declared
+        try:
+            self._emit_array(name, v, record.element)
+            emitted = self.lines
+        finally:
+            self.lines, self.declared = outer_lines, outer_declared
+        at = record.lines.index(record.slot)
+        record.lines[at:at + 1] = emitted
+        # Declared above the current scope, so it's visible here too --
+        # without this, assign() would redeclare the name further down.
+        self.declared.add(name)
+
     def assign(self, dst: str, dtype: str, expr: str):
         """Declares dst on first use, reassigns on every later one -- needed
         so a ForOp's loop-carried variable gets mutated in place inside the
@@ -226,7 +328,12 @@ class MSLLowering:
             if handler is None:
                 raise NotImplementedError(f"MSLLowering has no lowering for {type(node).__name__}")
             handler(node)
-        return "\n    ".join(self.lines)
+        # Deferral working as intended is the common case, so most reserved
+        # slots are never filled; they leave no trace in the generated MSL.
+        # lstrip() because a nested block's flush indents its lines.
+        return "\n    ".join(
+            line for line in self.lines if not line.lstrip().startswith(DEFER_SLOT_PREFIX)
+        )
 
     def visit_DotOp(self, op: DotOp):
         dst = self.define(op.result)
@@ -259,7 +366,7 @@ class MSLLowering:
         if op.result.type.tile_kind == "scalar":
             self.lines.append(f"int {dst} = {self.mapping.range_element(op.start)};")
         else:
-            self.deferred[op.result.name] = lambda idx: f"({idx[0]} + {op.start})"
+            self._defer(op.result, lambda idx: f"({idx[0]} + {op.start})")
     
     def visit_ExpandDimsOp(self, op: ExpandDimsOp):
         # Free -- inserting a size-1 axis doesn't change what expression to
@@ -269,7 +376,11 @@ class MSLLowering:
             # The inserted axis has stride 0, so element_at hands this
             # result's recipe exactly the source's own indices.
             self.define(op.result)
-            self.deferred[op.result.name] = self.deferred[op.source.name]
+            # Same recipe as the source, but its own slot at this point: the
+            # source's slot may already be filled, and this result's array (if
+            # it ever gets materialized) is a separate declaration under its
+            # own name.
+            self._defer(op.result, self.deferred[op.source.name].element)
             return
         self.env[op.result.name] = self.lookup(op.source)
 
@@ -342,9 +453,9 @@ class MSLLowering:
                 f"lhs shape {op.lhs.type.shape}, rhs shape {op.rhs.type.shape}"
             )
         if self._can_defer(op.lhs, op.rhs):
-            self.deferred[op.result.name] = lambda idx: (
+            self._defer(op.result, lambda idx: (
                 f"({self.element_at(op.lhs, shape, idx)} {op.op} {self.element_at(op.rhs, shape, idx)})"
-            )
+            ))
             return
         dims = "".join(f"[{d}]" for d in shape)
         self.lines.append(f"{dtype} {dst}{dims};")
@@ -416,7 +527,7 @@ class MSLLowering:
             )
 
         if self._can_defer(op.source):
-            self.deferred[op.result.name] = lambda idx: self.element_at(op.source, target_shape, idx)
+            self._defer(op.result, lambda idx: self.element_at(op.source, target_shape, idx))
             return
 
         dims = "".join(f"[{d}]" for d in target_shape)
@@ -595,14 +706,35 @@ class MSLLowering:
         dst = self.define(op.result)
         val = self.lookup(op.source)
 
+        dtype = op.result.type.dtype
+        if dtype not in REDUCE_ACC_DTYPE:
+            # Metal's __is_valid_simdgroup_type rejects long and bool, so
+            # simd_sum/simd_max have no overload for them -- emitting the call
+            # anyway would surface as an unreadable template error from the
+            # Metal compiler. Reducing through float (what this did for every
+            # dtype before) is not an option: it silently returned the wrong
+            # integer past 2^24 (issue #60).
+            raise NotImplementedError(
+                f"tl.{op.kind} over a {dtype} tile isn't supported: Metal's simdgroup "
+                f"reduction intrinsics only accept {', '.join(sorted(REDUCE_ACC_DTYPE))}. "
+                f"Cast the tile before reducing."
+            )
+        msl_dtype = op.result.type.msl_dtype
+        acc_dtype = REDUCE_ACC_DTYPE[dtype]
+
         self.reduce_result_ids.add(id(op.result))
+        # Which threadgroup buffer this reduction accumulates through, and so
+        # (by template deduction on mt_block_reduce's Acc) what it accumulates
+        # in. generate_msl declares one per accumulator type actually used.
+        self.reduce_acc_dtypes.add(acc_dtype)
+        shared = shared_sums_name(acc_dtype)
         fn = {"sum": "mt_block_sum", "max": "mt_block_max"}[op.kind]
         block_size = self.mapping.num_threads
         num_simd_groups = (block_size + 31) // 32
 
         self.assign(
-            dst, "float",
-            f"{fn}({val}, thread_index_in_threadgroup, simd_lane, simd_group, shared_sums, {num_simd_groups})",
+            dst, msl_dtype,
+            f"{fn}({val}, thread_index_in_threadgroup, simd_lane, simd_group, {shared}, {num_simd_groups})",
         )
 
     def visit_ZerosOp(self, op: ZerosOp):
@@ -649,20 +781,22 @@ class MSLLowering:
             self.env[result_val.name] = entry_name
     
     def visit_IfOp(self, op: IfOp):
+        # _nested_block rather than swapping self.lines by hand, so each
+        # branch is registered as an open scope (what _materialize checks
+        # before splicing a deferred array back into a defer site). It also
+        # scopes `declared` per branch, which is safe here: IRBuilder's
+        # _find_reassigned_names already rejects a v1 if whose branch
+        # reassigns an outer-scope name, so nothing has to escape a branch.
         cond = self.lookup(op.condition)
         self.lines.append(f"if ({cond}) {{")
-        outer_lines, self.lines = self.lines, []
-        self.visit(op.then_body)
-        then_lines, self.lines = self.lines, outer_lines
-        self.lines.extend(f"    {line}" for line in then_lines)
+        with self._nested_block():
+            self.visit(op.then_body)
         self.lines.append("}")
 
         if op.else_body:
             self.lines.append("else {")
-            outer_lines, self.lines = self.lines, []
-            self.visit(op.else_body)
-            else_lines, self.lines = self.lines, outer_lines
-            self.lines.extend(f"    {line}" for line in else_lines)
+            with self._nested_block():
+                self.visit(op.else_body)
             self.lines.append("}")
 
     def visit_TileSliceViewOp(self, op: TileSliceViewOp):
@@ -748,7 +882,14 @@ def generate_msl(
     sig = ",\n        ".join(args)
 
     header = MSL_REDUCTION_HEADER if visitor.reduce_result_ids else MSL_BASE_HEADER
-    shared_decl = "    threadgroup float shared_sums[32];\n" if visitor.reduce_result_ids else ""
+    # One buffer per accumulator type the kernel's reductions actually use --
+    # each one's type is what mt_block_reduce deduces its Acc from. 32 entries
+    # covers the largest threadgroup the hardware allows (1024 threads / 32
+    # lanes per simdgroup).
+    shared_decl = "".join(
+        f"    threadgroup {acc} {shared_sums_name(acc)}[32];\n"
+        for acc in sorted(visitor.reduce_acc_dtypes)
+    )
     shared_decl += "".join(f"    {decl}\n" for decl in visitor.shared_tile_decls)
 
     return f"""{header}

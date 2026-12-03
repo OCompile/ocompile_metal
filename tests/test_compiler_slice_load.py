@@ -3,28 +3,28 @@ import inspect
 
 import torch
 
-import ocompile_metal.language as tl
+import ocompile_metal.language as ocml
 from ocompile_metal.compiler import IRBuilder
 from ocompile_metal.ir import TileSliceViewOp, TileLoadOp, TileBinOp, ForOp, IfOp, ZerosOp, DotOp, TileStoreOp
 from ocompile_metal.signature import get_kernel_param_types, build_tile_signature
 
 
-def slice_load(A_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def slice_load(A_ptr, BLOCK_M: ocml.constexpr, BLOCK_N: ocml.constexpr):
     # Slice the first 16x16 sub-block from the matrix pointer
     A_slice = A_ptr[:16, :16]
     # Load the sliced view into local register tiles
-    tile = tl.load(A_slice)
+    tile = ocml.load(A_slice)
 
 
-def vector_add(A_ptr, B_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def vector_add(A_ptr, B_ptr, BLOCK_M: ocml.constexpr, BLOCK_N: ocml.constexpr):
     A_slice = A_ptr[:16, :16]
     B_slice = B_ptr[:16, :16]
-    a = tl.load(A_slice)
-    b = tl.load(B_slice)
+    a = ocml.load(A_slice)
+    b = ocml.load(B_slice)
     c = a + b
 
 
-def accumulate_loop(acc, BLOCK_K: tl.constexpr):
+def accumulate_loop(acc, BLOCK_K: ocml.constexpr):
     for k in range(0, 4, 1):
         acc = acc + 1
         if k > 1:
@@ -33,33 +33,33 @@ def accumulate_loop(acc, BLOCK_K: tl.constexpr):
             tmp2 = acc + 10
 
 
-def accumulate_loop_with_local(acc, BLOCK_K: tl.constexpr):
+def accumulate_loop_with_local(acc, BLOCK_K: ocml.constexpr):
     for k in range(0, 4, 1):
         tmp = acc + 1
         acc = tmp
 
 
-def dynamic_slice_loop(A_ptr, BLOCK_K: tl.constexpr):
+def dynamic_slice_loop(A_ptr, BLOCK_K: ocml.constexpr):
     for k in range(0, 64, BLOCK_K):
         a = A_ptr[0:16, k:k + BLOCK_K]
 
 
 def matmul_blocked(
     A_ptr, B_ptr, C_ptr,
-    M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
+    M: ocml.constexpr, N: ocml.constexpr, K: ocml.constexpr,
+    BLOCK_SIZE_M: ocml.constexpr, BLOCK_SIZE_N: ocml.constexpr, BLOCK_SIZE_K: ocml.constexpr,
 ):
     for m in range(0, M, BLOCK_SIZE_M):
         for n in range(0, N, BLOCK_SIZE_N):
-            acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            acc = ocml.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=ocml.float32)
             for k in range(0, K, BLOCK_SIZE_K):
                 a_slice = A_ptr[m:m + BLOCK_SIZE_M, k:k + BLOCK_SIZE_K]
-                a_tile = tl.load(a_slice)
+                a_tile = ocml.load(a_slice)
                 b_slice = B_ptr[k:k + BLOCK_SIZE_K, n:n + BLOCK_SIZE_N]
-                b_tile = tl.load(b_slice)
-                acc = acc + tl.dot(a_tile, b_tile)
+                b_tile = ocml.load(b_slice)
+                acc = acc + ocml.dot(a_tile, b_tile)
             c_slice = C_ptr[m:m + BLOCK_SIZE_M, n:n + BLOCK_SIZE_N]
-            tl.store(c_slice, acc)
+            ocml.store(c_slice, acc)
 
 
 def make_builder(func, runtime_values: tuple, constexpr_values: dict, num_threads: int) -> IRBuilder:
@@ -98,7 +98,7 @@ def test_binop_resolves_named_operands():
     assert isinstance(bin_op, TileBinOp)
     assert bin_op.op == "+"
     # Regression check: operands must resolve to the Values produced by the
-    # earlier `tl.load` calls (via visit_Name), not None.
+    # earlier `ocml.load` calls (via visit_Name), not None.
     assert bin_op.lhs.name == "%a"
     assert bin_op.rhs.name == "%b"
     assert bin_op.result.type.shape == (16, 16)
@@ -199,7 +199,7 @@ def test_matmul_blocked_nested_loops_carry_only_acc_through_k():
     n_for = m_for.body[0]
 
     # Neither m nor n carries anything across iterations: acc is created
-    # fresh (via tl.zeros) inside every n-iteration, not threaded through
+    # fresh (via ocml.zeros) inside every n-iteration, not threaded through
     # from a previous one -- so result_values/iter_args are both empty.
     assert m_for.iter_args == [] and m_for.result_values == []
     assert n_for.iter_args == [] and n_for.result_values == []
