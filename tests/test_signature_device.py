@@ -6,7 +6,7 @@ newBufferWithBytesNoCopy on `data_ptr()` -- instead of allocating a device
 buffer and copying into it. That call adopts a CPU virtual address, so an
 MPS tensor's pointer used to reach Objective-C and take the process down
 with SIGSEGV and no traceback. build_signature is the one classification
-point both jit.py and jit_old.py go through, so the check lives there.
+point every @jit launch goes through, so the check lives there.
 """
 import pytest
 import torch
