@@ -20,7 +20,7 @@ before running your script. The test suite's `conftest.py` sets this automatical
 ## Install
 
 ```sh
-git clone https://github.com/trudramukerji14/ocompile_metal.git
+git clone https://github.com/OCompile/ocompile_metal.git
 cd ocompile_metal
 uv sync
 ```
@@ -84,10 +84,10 @@ Full numbers, hardware/software specs, and methodology: [**BENCHMARKS.md**](BENC
 - **One `ocml.store` per kernel.** A second store raises `NotImplementedError` rather than silently overwriting or misaddressing.
 - **At most 1024 threads per threadgroup** — the Apple GPU hardware limit.
 - **Thread count is inferred from `constexpr` naming conventions** (`BLOCK_SIZE`, `BLOCK_SIZE_M`/`BLOCK_SIZE_N`, `BLOCK_N`) unless you pass `num_warps=` at launch. An unrecognized or ambiguous naming convention raises rather than guessing.
-- **Reductions support `float32`, `float16`, and `int32`.** `float16` accumulates in `float32` and casts back on output; `int32` accumulates exactly. `int64` and `bool` raise `NotImplementedError` — Metal's SIMD-group reduction intrinsics don't have an overload for either. Reductions stay within a single threadgroup; there's no grid-wide reduction across threadgroups yet ([issue #8](https://github.com/trudramukerji14/ocompile_metal/issues/8)).
+- **Reductions support `float32`, `float16`, and `int32`.** `float16` accumulates in `float32` and casts back on output; `int32` accumulates exactly. `int64` and `bool` raise `NotImplementedError` — Metal's SIMD-group reduction intrinsics don't have an overload for either. Reductions stay within a single threadgroup; there's no grid-wide reduction across threadgroups yet ([issue #8](https://github.com/OCompile/ocompile_metal/issues/8)).
 - **Tensor arguments must be CPU tensors.** The generated harness reads and writes a tensor's own host memory directly rather than copying; passing a tensor on another device (e.g. `mps`) raises a clear error naming the argument and device.
-- Unsupported or unrecognized constructs raise an error instead of silently compiling to something wrong. If you hit one, please [open an issue](https://github.com/trudramukerji14/ocompile_metal/issues) — the project's own discipline is to log a gap explicitly rather than guess at it, and a report is the fastest way to get it prioritized.
+- Unsupported or unrecognized constructs raise an error instead of silently compiling to something wrong. If you hit one, please [open an issue](https://github.com/OCompile/ocompile_metal/issues) — the project's own discipline is to log a gap explicitly rather than guess at it, and a report is the fastest way to get it prioritized.
 
 ## Status
 
-Correctness-first: every kernel in `tests/` is verified against a PyTorch reference on real Metal hardware, not just at the IR level. Performance work beyond the numbers in [BENCHMARKS.md](BENCHMARKS.md) is tracked as open issues, not silently deferred — see the [issue tracker](https://github.com/trudramukerji14/ocompile_metal/issues) for the current list of known gaps and in-progress design questions.
+Correctness-first: every kernel in `tests/` is verified against a PyTorch reference on real Metal hardware, not just at the IR level. Performance work beyond the numbers in [BENCHMARKS.md](BENCHMARKS.md) is tracked as open issues, not silently deferred — see the [issue tracker](https://github.com/OCompile/ocompile_metal/issues) for the current list of known gaps and in-progress design questions.
