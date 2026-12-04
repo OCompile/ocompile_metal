@@ -1,9 +1,11 @@
 # ocompile_metal/jit.py
 """
 IR-backed @jit: build_tile_signature -> IRBuilder -> mark_writable_pointers
--> MSLLowering (ocompile_metal/msl_lowering.py), instead of jit_old.py's
-direct AST -> MSLVisitor path. Same MiniJITFunction/jit public interface,
-so existing @jit-decorated kernels don't need to change.
+-> MSLLowering (ocompile_metal/msl_lowering.py). An earlier AST-direct path
+(straight to an MSLVisitor, no IR) existed alongside this one for a while
+as a reference during the rewrite; it was never kept in sync with
+correctness fixes landing here and was removed once this path covered
+every kernel it did.
 """
 import ast
 import inspect

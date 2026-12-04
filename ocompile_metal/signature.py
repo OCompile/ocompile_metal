@@ -42,10 +42,8 @@ class ArgSpec:
         if self.kind == "pointer":
             # `writable` is set by mark_writable_pointers() by tracing the IR's
             # TileStoreOps back to their root argument -- the real signal for
-            # writability. The "out" in name check is a temporary fallback for
-            # callers (jit.py) that don't build IR and so never call that pass;
-            # it only ever adds writability back, never removes what tracing found.
-            if self.writable or "out" in self.name:
+            # writability.
+            if self.writable:
                 return f"device {base}*"
             return f"device const {base}*"
 
