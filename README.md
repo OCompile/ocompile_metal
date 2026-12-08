@@ -82,7 +82,7 @@ Full numbers, hardware/software specs, and methodology: [**BENCHMARKS.md**](BENC
 - **One output element per thread.** No vectorized loads, no register tiling. This is the flatten execution model's core assumption, and the main reason matmul lags behind MPS — see the benchmarks above.
 - **`ocml.dot` has no hardware-matmul path.** It lowers to a scalar multiply-add loop with a serial K-reduction per thread, not `simdgroup_matrix`.
 - **One `ocml.store` per kernel.** A second store raises `NotImplementedError` rather than silently overwriting or misaddressing.
-- **At most 1024 threads per threadgroup** — the Apple GPU hardware limit.
+- **At most 1024 threads per threadgroup** — Metal's API cap; can be lower if the kernel uses a lot of `threadgroup` shared memory.
 - **Thread count is inferred from `constexpr` naming conventions** (`BLOCK_SIZE`, `BLOCK_SIZE_M`/`BLOCK_SIZE_N`, `BLOCK_N`) unless you pass `num_warps=` at launch. An unrecognized or ambiguous naming convention raises rather than guessing.
 - **Reductions support `float32`, `float16`, and `int32`.** `float16` accumulates in `float32` and casts back on output; `int32` accumulates exactly. `int64` and `bool` raise `NotImplementedError` — Metal's SIMD-group reduction intrinsics don't have an overload for either. Reductions stay within a single threadgroup; there's no grid-wide reduction across threadgroups yet ([issue #8](https://github.com/trudramukerji14/ocompile_metal/issues/8)).
 - **Tensor arguments must be CPU tensors.** The generated harness reads and writes a tensor's own host memory directly rather than copying; passing a tensor on another device (e.g. `mps`) raises a clear error naming the argument and device.
