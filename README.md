@@ -91,3 +91,7 @@ Full numbers, hardware/software specs, and methodology: [**BENCHMARKS.md**](BENC
 ## Status
 
 Correctness-first: every kernel in `tests/` is verified against a PyTorch reference on real Metal hardware, not just at the IR level. Performance work beyond the numbers in [BENCHMARKS.md](BENCHMARKS.md) is tracked as open issues, not silently deferred — see the [issue tracker](https://github.com/OCompile/ocompile_metal/issues) for the current list of known gaps and in-progress design questions.
+
+## License
+
+[MIT](LICENSE).
