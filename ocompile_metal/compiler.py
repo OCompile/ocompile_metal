@@ -1004,21 +1004,39 @@ def generate_objc_harness(
     kernel_name: str = "vector_add_kernel",
 ) -> str:
     cpp_signature_args = []
+    prepare_statements = []   # run before the encoder exists (see launch())
     binding_statements = []
+    mps_checks = []
 
     for spec in arg_specs:
         if spec.kind == "pointer":
             cpp_signature_args.append(f"torch::Tensor {spec.name}")
+            # Phase 1: .contiguous() may enqueue a torch op when the tensor is
+            # on MPS, so every one of these must run before the synchronize
+            # below, which in turn must run before anything is encoded.
+            prepare_statements.append(f"        auto {spec.name}_contig = {spec.name}.contiguous();")
+            mps_checks.append(f"{spec.name}_contig.is_mps()")
+            # Phase 2: bind. A CPU tensor is borrowed in place (unified memory,
+            # no copy). An MPS tensor already IS a Metal buffer -- its
+            # storage().data() is the MTLBuffer handle, not a host address --
+            # so it is bound directly at its storage offset instead of being
+            # wrapped. The module is device-agnostic: this branches per launch.
             binding_statements.append(f"""
-        auto {spec.name}_contig = {spec.name}.contiguous();
-        id<MTLBuffer> buf_{spec.name} = [device newBufferWithBytesNoCopy:{spec.name}_contig.data_ptr()
-                                                                 length:{spec.name}_contig.nbytes()
-                                                                options:MTLResourceStorageModeShared
-                                                            deallocator:nil];
+        id<MTLBuffer> buf_{spec.name} = nil;
+        NSUInteger off_{spec.name} = 0;
+        if ({spec.name}_contig.is_mps()) {{
+            buf_{spec.name} = __builtin_bit_cast(id<MTLBuffer>, {spec.name}_contig.storage().data());
+            off_{spec.name} = (NSUInteger){spec.name}_contig.storage_offset() * {spec.name}_contig.element_size();
+        }} else {{
+            buf_{spec.name} = [device newBufferWithBytesNoCopy:{spec.name}_contig.data_ptr()
+                                                        length:{spec.name}_contig.nbytes()
+                                                       options:MTLResourceStorageModeShared
+                                                   deallocator:nil];
+        }}
         TORCH_CHECK(buf_{spec.name} != nil,
                     "ocompile_metal: Metal could not wrap argument '{spec.name}' (",
                     {spec.name}_contig.nbytes(), " bytes) as a buffer");
-        [encoder setBuffer:buf_{spec.name} offset:0 atIndex:{spec.index}];""")
+        [encoder setBuffer:buf_{spec.name} offset:off_{spec.name} atIndex:{spec.index}];""")
         elif spec.kind == "scalar_bool":
             cpp_signature_args.append(f"bool {spec.name}")
             binding_statements.append(f"        [encoder setBytes:&{spec.name} length:sizeof(bool) atIndex:{spec.index}];")
@@ -1031,7 +1049,18 @@ def generate_objc_harness(
 
     cpp_signature_args.extend(["int grid_x", "int grid_y", "int grid_z"])
 
+    # PyTorch's MPS ops run on their own command queue, separate from the one
+    # this harness creates. Without a sync, a kernel could read an input a
+    # preceding torch op has not finished writing. Waiting for the MPS stream
+    # here (after every .contiguous() copy has been enqueued) orders them; our
+    # own waitUntilCompleted below orders everything that comes after.
+    sync_statement = (
+        f"        if ({' || '.join(mps_checks)}) {{ torch::mps::synchronize(); }}"
+        if mps_checks else ""
+    )
+
     return f"""#include <torch/extension.h>
+#include <torch/mps.h>
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <iostream>
@@ -1084,6 +1113,9 @@ static id<MTLComputePipelineState> get_pipeline_state(id<MTLDevice> device) {{
 
 void launch({", ".join(cpp_signature_args)}) {{
     @autoreleasepool {{
+{chr(10).join(prepare_statements)}
+{sync_statement}
+
         id<MTLDevice> device = get_device();
         id<MTLCommandQueue> queue = get_queue(device);
         id<MTLComputePipelineState> pipelineState = get_pipeline_state(device);
