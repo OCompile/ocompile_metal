@@ -1015,6 +1015,9 @@ def generate_objc_harness(
                                                                  length:{spec.name}_contig.nbytes()
                                                                 options:MTLResourceStorageModeShared
                                                             deallocator:nil];
+        TORCH_CHECK(buf_{spec.name} != nil,
+                    "ocompile_metal: Metal could not wrap argument '{spec.name}' (",
+                    {spec.name}_contig.nbytes(), " bytes) as a buffer");
         [encoder setBuffer:buf_{spec.name} offset:0 atIndex:{spec.index}];""")
         elif spec.kind == "scalar_bool":
             cpp_signature_args.append(f"bool {spec.name}")
@@ -1062,16 +1065,20 @@ static id<MTLComputePipelineState> get_pipeline_state(id<MTLDevice> device) {{
 
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:shaderSource options:nil error:&error];
-    if (!library) {{
-        std::cerr << "METAL COMPILATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n";
-        return nil;
-    }}
+    // Raise instead of printing and returning nil: a nil pipeline used to make
+    // launch() return normally with the output untouched, so a kernel whose
+    // generated MSL failed to compile looked like it had run.
+    TORCH_CHECK(library != nil,
+                "ocompile_metal: Metal shader compilation failed:\\n",
+                error ? [[error localizedDescription] UTF8String] : "(no error description)");
 
     id<MTLFunction> function = [library newFunctionWithName:@"{kernel_name}"];
+    TORCH_CHECK(function != nil,
+                "ocompile_metal: compiled library has no function '{kernel_name}'");
     pipelineState = [device newComputePipelineStateWithFunction:function error:&error];
-    if (!pipelineState) {{
-        std::cerr << "PIPELINE STATE CREATION FAILED:\\n" << [[error localizedDescription] UTF8String] << "\\n";
-    }}
+    TORCH_CHECK(pipelineState != nil,
+                "ocompile_metal: Metal pipeline state creation failed:\\n",
+                error ? [[error localizedDescription] UTF8String] : "(no error description)");
     return pipelineState;
 }}
 
@@ -1080,9 +1087,6 @@ void launch({", ".join(cpp_signature_args)}) {{
         id<MTLDevice> device = get_device();
         id<MTLCommandQueue> queue = get_queue(device);
         id<MTLComputePipelineState> pipelineState = get_pipeline_state(device);
-        if (!pipelineState) {{
-            return;
-        }}
 
         id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
@@ -1095,6 +1099,15 @@ void launch({", ".join(cpp_signature_args)}) {{
         [encoder endEncoding];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
+        // A GPU fault (e.g. an out-of-bounds access) is reported only through
+        // the command buffer's status/error; without this check launch()
+        // returned normally and the caller saw stale or partial output.
+        if (commandBuffer.status != MTLCommandBufferStatusCompleted) {{
+            NSString *desc = commandBuffer.error
+                ? [commandBuffer.error localizedDescription] : @"no error description";
+            TORCH_CHECK(false, "ocompile_metal: GPU command buffer did not complete (status ",
+                        (int)commandBuffer.status, "): ", [desc UTF8String]);
+        }}
     }}
 }}
 """
