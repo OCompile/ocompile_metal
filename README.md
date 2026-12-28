@@ -55,7 +55,7 @@ vector_add[grid](x, y, out, N, BLOCK_SIZE=1024)
 assert torch.allclose(out, x + y, atol=1e-5)
 ```
 
-Tensor arguments must be **CPU tensors** — the generated harness reads and writes a tensor's own host memory directly (`newBufferWithBytesNoCopy` over `data_ptr()`), not a copy. Passing an MPS tensor raises a clear error naming the problem rather than crashing; see [Known limitations](#known-limitations).
+Tensor arguments can be **CPU or MPS tensors**. A CPU tensor is read and written in place through its own host memory (`newBufferWithBytesNoCopy` over `data_ptr()`, no copy). An MPS tensor already is a Metal buffer, so it is bound directly. Before an MPS launch the harness synchronizes PyTorch's MPS stream, so a launch is ordered correctly against torch ops on either side of it. Any other device raises an error naming the argument and device; see [Known limitations](#known-limitations).
 
 More worked examples — masked reductions, softmax, blocked and pointer-arithmetic matmul — are in [`tests/`](tests/), each a real `@jit` kernel verified against a PyTorch reference on real hardware. [`tests/README.md`](tests/README.md) explains how to run them individually.
 
@@ -85,7 +85,8 @@ Full numbers, hardware/software specs, and methodology: [**BENCHMARKS.md**](BENC
 - **At most 1024 threads per threadgroup** — Metal's API cap; can be lower if the kernel uses a lot of `threadgroup` shared memory.
 - **Thread count is inferred from `constexpr` naming conventions** (`BLOCK_SIZE`, `BLOCK_SIZE_M`/`BLOCK_SIZE_N`, `BLOCK_N`) unless you pass `num_warps=` at launch. An unrecognized or ambiguous naming convention raises rather than guessing.
 - **Reductions support `float32`, `float16`, and `int32`.** `float16` accumulates in `float32` and casts back on output; `int32` accumulates exactly. `int64` and `bool` raise `NotImplementedError` — Metal's SIMD-group reduction intrinsics don't have an overload for either. Reductions stay within a single threadgroup; there's no grid-wide reduction across threadgroups yet ([issue #8](https://github.com/OCompile/ocompile_metal/issues/8)).
-- **Tensor arguments must be CPU tensors.** The generated harness reads and writes a tensor's own host memory directly rather than copying; passing a tensor on another device (e.g. `mps`) raises a clear error naming the argument and device.
+- **Tensor arguments must be CPU or MPS tensors, and written ones must be contiguous.** Any other device raises a clear error naming the argument and device. A tensor the kernel stores to must also be contiguous: the harness would otherwise write into a temporary copy, so it raises instead. Read-only non-contiguous inputs are fine.
+- **Each MPS launch synchronizes PyTorch's MPS stream** (`torch::mps::synchronize()`) before running, to order the kernel against surrounding torch ops. That stalls any pending MPS work on every launch; encoding into PyTorch's own command buffer instead is a possible later optimization.
 - Unsupported or unrecognized constructs raise an error instead of silently compiling to something wrong. If you hit one, please [open an issue](https://github.com/OCompile/ocompile_metal/issues) — the project's own discipline is to log a gap explicitly rather than guess at it, and a report is the fastest way to get it prioritized.
 
 ## Status
