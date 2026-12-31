@@ -30,6 +30,10 @@ class MiniJITFunction(Generic[T]):
         self.runtime_names, self.constexpr_names = get_kernel_param_types(self.fn_def)
         self.all_param_names = [a.arg for a in self.fn_def.args.args]
         self.kernel_cache = {}
+        # hash_id -> names of pointer args the kernel stores to. Recorded at
+        # compile time (mark_writable_pointers only runs on a cache miss) so
+        # the contiguity check below can run on every launch, including hits.
+        self.writable_args = {}
 
     def __getitem__(self, grid) -> Callable[..., None]:
         """
@@ -84,6 +88,29 @@ class MiniJITFunction(Generic[T]):
             cpp_source = generate_objc_harness(msl_code, arg_specs, num_threads, kernel_name=self.fn.__name__)
             compiled_kernel = compile_kernel(cpp_source, kernel_name=self.fn.__name__)
             self.kernel_cache[hash_id] = compiled_kernel
+            self.writable_args[hash_id] = frozenset(
+                spec.name for spec in arg_specs if spec.kind == "pointer" and spec.writable
+            )
+
+        # The harness wraps each pointer arg in `.contiguous()`. For a
+        # non-contiguous tensor that is a copy, so a kernel writing through
+        # it would update the copy and leave the caller's tensor untouched,
+        # with no error. Strides aren't part of the cache key, so this has
+        # to be checked on every launch, not only on compile.
+        for name, val in zip(self.runtime_names, runtime_values):
+            if (
+                name in self.writable_args[hash_id]
+                and isinstance(val, torch.Tensor)
+                and not val.is_contiguous()
+            ):
+                raise ValueError(
+                    f"argument '{name}' is written by the kernel but is not contiguous "
+                    f"(strides {tuple(val.stride())} for shape {tuple(val.shape)}); the "
+                    f"launch would write into a temporary copy and leave '{name}' "
+                    f"unchanged. Pass a contiguous tensor, e.g. allocate it with "
+                    f"torch.empty_like(...) or call '{name}.contiguous()' and copy the "
+                    f"result back yourself."
+                )
 
         # 6. Normalize Grid & Launch
         grid_dims = grid(constexpr_values) if callable(grid) else grid
